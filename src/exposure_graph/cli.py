@@ -307,12 +307,29 @@ def cmd_profile_run(args) -> int:
         progress=_progress_printer if args.progress else (lambda event: None),
         options={"max_messages": args.max_messages, "offline": args.offline},
     )
+    print(f"Scanning {', '.join(sources)}. Checking app signatures can take a couple of minutes.",
+          file=sys.stderr)
     profile = scan(collectors, ctx, None if args.no_save else _profiles())
     if args.out:
         _emit(profile, args.out)
     _emit(_section(profile, "summary"))
+    for hint in setup_hints(profile):
+        print(f"hint: {hint}", file=sys.stderr)
     failed = [s for s, v in profile["sources"].items() if v["status"] == SourceStatus.ERROR.value]
     return 1 if failed else 0
+
+
+FULL_DISK_ACCESS_HINT = (
+    "Some checks need Full Disk Access. Grant it to your terminal app in System Settings > "
+    "Privacy & Security > Full Disk Access, then run the scan again."
+)
+
+
+def setup_hints(profile: dict) -> list[str]:
+    """Plain next steps for sources that ran with less access than they need."""
+    if any(v.get("stats", {}).get("needs_full_disk_access") for v in profile["sources"].values()):
+        return [FULL_DISK_ACCESS_HINT]
+    return []
 
 
 def _section(profile: dict, name: str) -> Any:

@@ -128,3 +128,10 @@ def test_missing_client_ids_exit_with_setup_hint(monkeypatch):
     with pytest.raises(SystemExit, match="MICROSOFT_CLIENT_ID is not set"):
         cli._microsoft_client()
     assert cli._google_client(required=False) is None and cli._microsoft_client(required=False) is None
+
+
+def test_setup_hints_ask_for_full_disk_access_only_when_needed():
+    needs = {"sources": {"macos": {"stats": {"needs_full_disk_access": 1}}, "chrome": {"stats": {}}}}
+    fine = {"sources": {"macos": {"stats": {"needs_full_disk_access": 0}}}}
+    assert cli.setup_hints(needs) == [cli.FULL_DISK_ACCESS_HINT]
+    assert cli.setup_hints(fine) == []
