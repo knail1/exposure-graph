@@ -13,7 +13,9 @@ Three quantities, all 0..1 until the final score:
    0.3, a file its sensitivity score). A mailbox that can reset 37 accounts
    ends up near 1.0, which is the README's point: exposure compounds, and
    email is usually the root. Cycles (reused passwords, an identity provider
-   that is also a mailbox) are cut where they close.
+   that is also a mailbox) are cut where they close. Forwarded mail
+   (RECEIVES_MAIL_OF) passes on only the mail and what it can reset, not the
+   account: through that edge, m counts as own(m) plus its RECOVERS edges.
 
 3. Exposure score, 0–100, higher means more exposed:
 
@@ -34,7 +36,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from ..model import Finding
-from .model import Graph, Node, NodeType, traversable
+from .model import Edge, EdgeType, Graph, Node, NodeType, traversable
 
 FINDING_WEIGHT = 0.35  # α
 PATH_WEIGHT = 0.25  # β
@@ -70,11 +72,11 @@ def node_values(graph: Graph) -> dict[str, float]:
         while stack:
             node_id, children = stack[-1]
             advanced = False
-            for child, _ in children:
-                if child in values or child in on_stack:
+            for e in children:
+                if e.dst in values or e.dst in on_stack:
                     continue
-                on_stack.add(child)
-                stack.append((child, iter(_children(graph, child))))
+                on_stack.add(e.dst)
+                stack.append((e.dst, iter(_children(graph, e.dst))))
                 advanced = True
                 break
             if advanced:
@@ -82,15 +84,27 @@ def node_values(graph: Graph) -> dict[str, float]:
             stack.pop()
             on_stack.discard(node_id)
             remaining = 1.0 - own_value(graph.nodes[node_id])
-            for child, weight in _children(graph, node_id):
-                # A child still on the stack closes a cycle; it contributes nothing here.
-                remaining *= 1.0 - weight * values.get(child, 0.0)
+            for e in _children(graph, node_id):
+                if e.dst not in values:
+                    continue  # still on the stack: it closes a cycle and contributes nothing here
+                mail_only = e.type == EdgeType.RECEIVES_MAIL_OF
+                value = mail_value(graph, e.dst, values) if mail_only else values[e.dst]
+                remaining *= 1.0 - e.weight * value
             values[node_id] = round(1.0 - remaining, 4)
     return values
 
 
-def _children(graph: Graph, node_id: str) -> list[tuple[str, float]]:
-    return [(e.dst, e.weight) for e in graph.out_edges(node_id) if traversable(e.type)]
+def mail_value(graph: Graph, node_id: str, values: dict[str, float]) -> float:
+    """What receiving an account's mail is worth: the mail and the resets it carries, not the account."""
+    remaining = 1.0 - own_value(graph.nodes[node_id])
+    for e in graph.out_edges(node_id):
+        if e.type == EdgeType.RECOVERS:
+            remaining *= 1.0 - e.weight * values.get(e.dst, 0.0)
+    return round(1.0 - remaining, 4)
+
+
+def _children(graph: Graph, node_id: str) -> list[Edge]:
+    return [e for e in graph.out_edges(node_id) if traversable(e.type)]
 
 
 def combine(risks: Iterable[float], weight: float) -> float:

@@ -8,7 +8,7 @@ import pytest
 from exposure_graph.auth.accounts import MemoryBackend
 from exposure_graph.graph.builder import PERSON_ID, build_graph
 from exposure_graph.graph.model import Edge, EdgeType, Node, NodeType
-from exposure_graph.graph.paths import find_attack_paths, foothold_likelihood
+from exposure_graph.graph.paths import _best_paths_from, find_attack_paths, foothold_likelihood
 from exposure_graph.graph.scoring import exposure_score, node_values
 from exposure_graph.model import (
     Breadth, CollectorResult, Effort, Finding, Remediation, ScanContext, SourceStatus,
@@ -201,6 +201,96 @@ def test_breach_at_a_site_starts_at_your_saved_password_for_it():
     to_mail = [p for p in paths if p.nodes[-1] == EMAIL]
     assert to_mail and to_mail[0].edges[0] == EdgeType.REUSED_ACROSS
     assert not [p for p in paths if p.nodes == [CRED_SPOTIFY, "service:spotify.com"]]  # restates it
+
+
+EXT = "mailbox:0123456789abcdef"
+FORWARDING = Finding(
+    "gmail", "auto_forwarding_on", "All your mail is automatically forwarded to old.alice@mailhost.example",
+    EMAIL, 1.0, Breadth.PEOPLE, 0.9, Remediation("Turn off automatic forwarding"), key=EXT,
+    entry_points=(EXT,))
+
+
+def forwarding_result():
+    """alice@example.com forwards all her mail to an address outside her accounts."""
+    return CollectorResult("gmail", nodes=[
+        Node(EMAIL, NodeType.EMAIL_ACCOUNT, "alice@example.com"),
+        Node(EXT, NodeType.EXTERNAL_MAILBOX, "old.alice@mailhost.example"),
+    ], edges=[Edge(EXT, EMAIL, EdgeType.RECEIVES_MAIL_OF)], findings=[FORWARDING])
+
+
+def test_forwarded_mail_resets_accounts_but_does_not_open_the_account():
+    """Whoever reads the forwarded mail can reset chase.com, but can't open alice's Drive."""
+    g, warnings = build_graph(all_results() + [forwarding_result()])
+    assert warnings == []
+    assert TAX not in _best_paths_from(g, EXT)
+    paths = find_attack_paths(g, [FORWARDING])
+    assert paths and {p.nodes[0] for p in paths} == {EXT}
+    assert all(p.nodes[:2] == [EXT, EMAIL] and p.edges[1] == EdgeType.RECOVERS for p in paths)
+    assert not [p for p in paths if TAX in p.nodes]
+    # The sentence starts with the address as it is, not "Old.alice@...".
+    assert paths[0].to_dict(g)["summary"].startswith(
+        "old.alice@mailhost.example receives the mail of alice@example.com, which can reset the password of")
+
+
+def test_a_mailbox_also_held_in_full_still_reaches_its_files():
+    """Reading alice's mail is the cheaper way to her mailbox; her reused Google password is the full one.
+
+    Built by hand rather than from all_results(), whose mailbox can reset google.com: the Gmail
+    collector never gives a mailbox that edge to its own provider, and with it the cheaper mail-only
+    route would claim google.com first, on a path that already holds the mailbox.
+    """
+    cred = "credential:chrome:Default:mailhost.example"
+    mailhost = "service:mailhost.example"
+    g, warnings = build_graph([CollectorResult("chrome", nodes=[
+        Node(EMAIL, NodeType.EMAIL_ACCOUNT, "alice@example.com"),
+        Node(TAX, NodeType.FILE, "2023 Tax Return.pdf", {"sensitivity": 0.8}),
+        Node(EXT, NodeType.EXTERNAL_MAILBOX, "old.alice@mailhost.example"),
+        Node(cred, NodeType.CREDENTIAL, "mailhost.example", {"leaked": True}),
+        Node(CRED_GOOGLE, NodeType.CREDENTIAL, "google.com", {"reused": True}),
+        Node(mailhost, NodeType.SERVICE_ACCOUNT, "mailhost.example"),
+        Node("service:google.com", NodeType.SERVICE_ACCOUNT, "google.com"),
+        Node("service:chase.com", NodeType.SERVICE_ACCOUNT, "chase.com"),
+    ], edges=[
+        Edge(cred, mailhost, EdgeType.AUTHENTICATES),
+        Edge(mailhost, EXT, EdgeType.CONTROLS),  # signing in there opens that mailbox
+        Edge(EXT, EMAIL, EdgeType.RECEIVES_MAIL_OF),
+        Edge(cred, CRED_GOOGLE, EdgeType.REUSED_ACROSS),
+        Edge(CRED_GOOGLE, "service:google.com", EdgeType.AUTHENTICATES),
+        Edge(EMAIL, "service:chase.com", EdgeType.RECOVERS),
+        Edge(EMAIL, TAX, EdgeType.CONTROLS),
+    ])])
+    assert warnings == []
+    best = _best_paths_from(g, cred)
+    # 0.9 × 0.9 × 0.9 through the forwarded mail beats 0.6 × 0.9 × 0.9 through the reused password...
+    assert best[EMAIL][1] == [cred, mailhost, EXT, EMAIL]
+    assert best["service:chase.com"][1] == [cred, mailhost, EXT, EMAIL, "service:chase.com"]
+    # ...but only the password, which opens the account itself, goes on to the Drive file.
+    assert best[TAX][1] == [cred, CRED_GOOGLE, "service:google.com", EMAIL, TAX]
+    assert best[TAX][0] == pytest.approx(0.6 * 0.9 * 0.9 * 0.9)
+    leaked = Finding("chrome", "leaked_password", "Your saved password for mailhost.example was leaked", cred,
+                     0.8, Breadth.PUBLIC, 1.0, Remediation("Change your password for mailhost.example"))
+    paths = {p.nodes[-1]: p for p in find_attack_paths(g, [leaked])}
+    assert paths[TAX].nodes == [cred, CRED_GOOGLE, "service:google.com", EMAIL, TAX]
+    # Ending at the mailbox by reading its mail is worth the mail and its resets, not the Drive file.
+    assert paths[EMAIL].risk == pytest.approx(0.9 * 0.9 * 0.9 * (1 - 0.4 * (1 - 0.8 * 0.3)), abs=1e-3)
+
+
+def test_forwarded_mail_is_worth_the_mail_and_its_resets_not_the_account():
+    chase = "service:chase.com"
+    g, _ = build_graph([CollectorResult("gmail", nodes=[
+        Node(EMAIL, NodeType.EMAIL_ACCOUNT, "alice@example.com"),
+        Node(EXT, NodeType.EXTERNAL_MAILBOX, "old.alice@mailhost.example"),
+        Node(chase, NodeType.SERVICE_ACCOUNT, "chase.com"),
+        Node(TAX, NodeType.FILE, "2023 Tax Return.pdf", {"sensitivity": 0.8}),
+    ], edges=[
+        Edge(EXT, EMAIL, EdgeType.RECEIVES_MAIL_OF),
+        Edge(EMAIL, chase, EdgeType.RECOVERS),
+        Edge(EMAIL, TAX, EdgeType.CONTROLS),
+    ])])
+    v = node_values(g)
+    assert v[EMAIL] == pytest.approx(1 - 0.4 * (1 - 0.8 * 0.3) * (1 - 0.9 * 0.8), abs=1e-4)
+    # The mail itself (0.6) and the chase.com reset, but not the tax return in the account's Drive.
+    assert v[EXT] == pytest.approx(0.9 * (1 - 0.4 * (1 - 0.8 * 0.3)), abs=1e-4)
 
 
 def test_profile_shape_score_and_top_fixes():

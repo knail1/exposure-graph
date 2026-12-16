@@ -27,6 +27,12 @@ Mac) and follows attack edges to an asset worth having.
   credentials, and a hygiene setting stored on a node (sites allowed to use
   the camera) names none, so it never starts a path.
 
+- Forwarded mail gives its reader the mail, not the account. Whoever
+  receives your forwarded mail can use the password resets that arrive in
+  it, but can't open your Drive or change your settings, so after a
+  "receives the mail of" step the only way on is "can reset the password
+  of". The search tracks that as part of its state.
+
 - Paths go beyond what their finding says. A leaked password signing in to
   its own site, or a link opening its own file, is the finding itself, and
   counting it again would double the same risk. One step that joins two
@@ -47,7 +53,7 @@ from typing import Sequence
 
 from ..model import BREADTH_WEIGHT, Breadth, Finding, Severity
 from .model import EdgeType, Graph, Node, NodeType, traversable
-from .scoring import node_values
+from .scoring import mail_value, node_values
 
 MAX_NODES = 7
 LOCAL_FOOTHOLD_MIN_EXPLOITABILITY = 0.6
@@ -64,6 +70,9 @@ OUTSIDER_EDGES = {EdgeType.PUBLIC_VIA, EdgeType.SHARED_WITH, EdgeType.RECEIVES_M
 # own file. A path made only of these restates its finding and would count the same risk twice.
 DEFINING_EDGES = {EdgeType.AUTHENTICATES, EdgeType.PUBLIC_VIA, EdgeType.SHARED_WITH,
                   EdgeType.RECEIVES_MAIL_OF}
+# What reading someone's mail lets you do next: use the password resets that arrive in it. Not
+# whatever the account itself controls (its Drive files, the accounts signed in with it).
+AFTER_MAIL_ONLY = {EdgeType.RECOVERS}
 
 
 def is_target(node: Node) -> bool:
@@ -151,7 +160,12 @@ def summarize(graph: Graph, nodes: Sequence[str], edges: Sequence[EdgeType]) -> 
     for edge_type, node_id in zip(edges, nodes[1:], strict=True):
         parts.append(f"{VERB.get(edge_type, '→')} {describe(graph.nodes[node_id])}")
     text = ", which ".join([parts[0] + " " + parts[1]] + parts[2:]) if len(parts) > 1 else parts[0]
-    return text[0].upper() + text[1:] + "."
+    first = graph.nodes[nodes[0]]
+    if parts[0] != (first.label or first.id):
+        # Our own wording ("your saved password for…", "this Mac") starts a sentence. A bare label,
+        # such as an address, is shown as it is written.
+        text = text[0].upper() + text[1:]
+    return text + "."
 
 
 def find_attack_paths(
@@ -183,7 +197,10 @@ def find_attack_paths(
                     continue
                 if all(e in DEFINING_EDGES for e in edges):
                     continue
-                risk = round(likelihood * product * values.get(target, 0.0), 4)
+                # A path that ends by reading the target's mail gets the mail, not the account.
+                value = (mail_value(graph, target, values) if edges[-1] == EdgeType.RECEIVES_MAIL_OF
+                         else values.get(target, 0.0))
+                risk = round(likelihood * product * value, 4)
                 if risk >= MIN_PATH_RISK:
                     candidates.append(AttackPath(finding, nodes, edges, risk))
 
@@ -204,21 +221,35 @@ def find_attack_paths(
 
 
 def _best_paths_from(graph: Graph, start: str) -> dict[str, tuple[float, list[str], list[EdgeType]]]:
-    """Max-product path to every reachable node, within MAX_NODES nodes."""
+    """Max-product path to every reachable node, within MAX_NODES nodes.
+
+    A node reached through forwarded mail is held only partly ("mail only": the next step must be in
+    AFTER_MAIL_ONLY), so the search state is (node, mail only). A node can be reached cheaply through
+    its mail and, at a higher cost, in full, and the full arrival still goes on to everything the
+    node controls. Each node reports its single best path either way.
+    """
     best: dict[str, tuple[float, list[str], list[EdgeType]]] = {}
-    heap: list[tuple[float, int, str, list[str], list[EdgeType]]] = [(0.0, 0, start, [start], [])]
+    expanded: set[tuple[str, bool]] = set()
+    heap: list[tuple[float, int, str, bool, list[str], list[EdgeType]]] = [
+        (0.0, 0, start, False, [start], [])]
     counter = 0
     while heap:
-        cost, _, node_id, nodes, edges = heapq.heappop(heap)
-        if node_id in best:
-            continue
-        best[node_id] = (math.exp(-cost), nodes, edges)
+        cost, _, node_id, mail_only, nodes, edges = heapq.heappop(heap)
+        if (node_id, False) in expanded or (node_id, mail_only) in expanded:
+            continue  # already held in full, or already held this way more cheaply
+        expanded.add((node_id, mail_only))
+        best.setdefault(node_id, (math.exp(-cost), nodes, edges))
         if len(nodes) >= MAX_NODES:
             continue
         for e in graph.out_edges(node_id):
-            if not traversable(e.type) or e.dst in best or e.dst in nodes:
+            if not traversable(e.type) or e.dst in nodes:
+                continue
+            if mail_only and e.type not in AFTER_MAIL_ONLY:
+                continue
+            next_mail_only = e.type == EdgeType.RECEIVES_MAIL_OF
+            if (e.dst, False) in expanded or (e.dst, next_mail_only) in expanded:
                 continue
             counter += 1
-            step = (cost - math.log(e.weight), counter, e.dst, nodes + [e.dst], edges + [e.type])
-            heapq.heappush(heap, step)
+            heapq.heappush(heap, (cost - math.log(e.weight), counter, e.dst, next_mail_only,
+                                  nodes + [e.dst], edges + [e.type]))
     return best
