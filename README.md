@@ -28,7 +28,7 @@ Every source is opted into separately, through an OAuth grant or a local permiss
 - **Sensitive content indicators:** messages likely to hold credentials, financial statements, ID scans, tax documents, or medical information. Classification happens in memory. Only the label and message ID are stored, never the content.
 - **Phishing and scam exposure:** the volume and patterns of suspicious inbound mail.
 - **Attachment risk:** sensitive or executable attachments left in the mailbox.
-- **Auto-forwarding and filters:** forwarding addresses and filters that could leak mail silently. These are readable with the `gmail.settings.basic` scope.
+- **Auto-forwarding and filters:** forwarding addresses and filters that could leak mail silently, or hide security alerts. These are read with the same `gmail.readonly` grant, so no extra consent step is needed. If Google refuses the settings reads, the scan says so and runs its other checks.
 
 Constraints:
 - `gmail.readonly` is a Google **restricted scope**. A public app that uses it needs Google's OAuth verification and an annual third-party security assessment (CASA), and it must follow the Google API Services User Data Policy, including its Limited Use rules. Until that is done, the app is limited to test users.
@@ -153,11 +153,15 @@ docs/
   design/           product spec, UX, and design notes
   specs/            component tech specs (e.g. email-oauth-connector.md)
 src/exposure_graph/
-  auth/             OAuth / OIDC and multi-account token storage
-  collectors/       one module per source (gmail, drive, onedrive, icloud, chrome, macos)
-  graph/            normalizer, graph model, scoring
-  report/           exposure profile output
-  cli.py            command line entry point
+  auth/             OAuth / OIDC (Google, Microsoft) and multi-account token storage
+  collectors/       one module per source (gmail, gdrive, onedrive, icloud, chrome, macos)
+  classify/         sensitivity rules for file names, mail and domains (metadata only)
+  graph/            graph model and builder, scoring, attack paths
+  report/           exposure profile and rescan diff
+  model.py          finding and collector-result schema
+  scan.py           runs the collectors and builds the profile
+  store.py          encrypted scan history (AES-256-GCM, key in the Keychain)
+  cli.py            command line entry point (developer interface; no app UI yet)
 tests/
   fixtures/         synthetic test data only, never real user data
 .github/
@@ -175,25 +179,36 @@ uv run --extra dev pytest            # run the tests (offline)
 uv run exposure-graph --help
 ```
 
-Connecting a real mailbox needs a Google OAuth "Desktop app" client. Follow the setup in [docs/specs/email-oauth-connector.md](docs/specs/email-oauth-connector.md#8-setup-to-run-against-a-real-mailbox), then:
+Scan this Mac and Chrome with no account connected:
 
 ```bash
-uv run exposure-graph accounts add --email you@example.com   # repeat for each mailbox
-uv run exposure-graph scan gmail --all --max 500
+uv run exposure-graph profile run --source macos --source chrome --progress
+uv run exposure-graph profile show --section top_fixes
 ```
+
+Connecting accounts needs your own OAuth clients: a Google "Desktop app" client (Gmail and Drive) and a Microsoft public client (OneDrive). Setup is in [docs/specs/email-oauth-connector.md](docs/specs/email-oauth-connector.md#8-setup-to-run-against-a-real-mailbox) and [docs/specs/backend.md](docs/specs/backend.md#4-setup). Then:
+
+```bash
+uv run exposure-graph accounts add --email you@example.com --grant gmail --grant drive
+uv run exposure-graph accounts add --provider microsoft --email you@example.com
+uv run exposure-graph profile run --progress     # every source; saved encrypted
+uv run exposure-graph profile diff               # what changed since the last scan
+```
+
+The full profile, with every finding, attack path and the graph, is JSON (`profile show --section all`). [docs/specs/backend.md](docs/specs/backend.md) describes it. Raw Gmail metadata is still available with `scan gmail`.
 
 ## Roadmap
 
 The full plan, product spec, and checklist are in [todo.md](todo.md).
 
 - [x] OAuth onboarding and secure token storage (Gmail first, multi-account)
-- [ ] Google Drive and OneDrive sharing collectors
-- [ ] iCloud Drive local file collector
-- [ ] Sensitivity classifiers for file types and mail categories
-- [ ] Chrome collector (cookies, password-check flags, extensions, Safe Browsing level)
-- [ ] macOS posture collector
-- [ ] Graph model and scoring engine
-- [ ] Exposure profile report with remediation guidance
+- [x] Google Drive and OneDrive sharing collectors
+- [x] iCloud Drive local file collector
+- [x] Sensitivity classifiers for file types and mail categories
+- [x] Chrome collector (cookies, password-check flags, extensions, Safe Browsing level)
+- [x] macOS posture collector
+- [x] Graph model and scoring engine, with attack paths
+- [ ] Exposure profile report with remediation guidance (JSON profile, fixes and deep links done; app UI not started)
 - [ ] Google OAuth verification and CASA assessment for restricted scopes
 - [ ] Continuous monitoring (re-scan and alert on new exposure)
 

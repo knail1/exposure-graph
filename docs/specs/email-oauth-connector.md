@@ -167,6 +167,10 @@ If `--email` is given, the lowercased ID-token email must equal it. On mismatch,
 - **Retries:** 429, 5xx, and 403 with reason `rateLimitExceeded` or `userRateLimitExceeded` retry with backoff of 1, 2, 4, 8, 16 s, capped at 32 s, for up to 5 retries. Any other 4xx fails at once.
 - **Quota:** Gmail allows about 250 quota units per user per second, and `messages.list` and `messages.get` cost 5 units each. The sequential client stays well under that. Parallel fetching or the batch endpoint is future work (§11).
 
+The analysis collector (`collectors/gmail_findings.py`, see [backend.md](backend.md)) also uses:
+- `GET .../messages?q=…&maxResults=1`, read only for `resultSizeEstimate`, to count sensitive categories and attachments without fetching them.
+- `GET .../settings/autoForwarding`, `GET .../settings/forwardingAddresses` and `GET .../settings/filters`, read under `gmail.readonly`. A 403 degrades to a note.
+
 Subjects are metadata, but they can be sensitive ("Your lab results"). They stay on the device in the scan output (mode 0600) and must not be sent to analytics or remote services.
 
 ---
@@ -249,5 +253,5 @@ Manual check (real account): run §8 step 5 against a test-user mailbox. Confirm
 - **Microsoft (Outlook.com / Microsoft 365):** MSAL public client with PKCE; scopes `openid email offline_access Mail.Read`; Graph `/me/messages?$select=from,subject,receivedDateTime,internetMessageHeaders`. The same `AccountStore` takes `provider="microsoft"`.
 - **Incremental sync:** store `historyId` from `users.getProfile` and use `users.history.list` (athena's design).
 - **Throughput:** bounded concurrency or Gmail batch requests, with a per-user quota token bucket.
-- **Settings checks:** `gmail.settings.basic` for auto-forwarding and filters (README §1). That's a separate consent step, so the base grant stays minimal.
+- **Settings checks:** done in v0.2. Auto-forwarding, forwarding addresses and filters are read under `gmail.readonly`, so no separate consent step is needed. If a real account answers 403, fall back to asking for `gmail.settings.basic` incrementally.
 - **Native app:** move the flow to Swift (ASWebAuthenticationSession + Keychain Services) per todo.md §8, keeping this protocol unchanged.
