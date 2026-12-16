@@ -145,6 +145,6 @@ The diff (`report/diff.py`) reports new findings, resolved findings, severity ch
   - macOS: `sfltool dumpbtm` and `profiles` output as root, and some rarely seen messages (`collectors/macos.py`).
   - Drive: permission ids inherited from folders.
   - OneDrive: whether work and school accounts need `Prefer: hierarchicalsharing` to report sharing in delta.
-  - Gmail: search operators (`filename:`, negated groups, `category:` with tabs off), and whether the settings reads work under `gmail.readonly`.
+  - Gmail: search operators (`filename:`, negated groups, `category:` with tabs off). The settings reads need no extra scope: Google's API reference lists `gmail.readonly` for all three.
 - Safari, Firefox, Outlook mail, Dropbox, and password-manager breach data are not collected yet (README "Out of scope").
 - Scoring weights are provisional (ADR 0004).

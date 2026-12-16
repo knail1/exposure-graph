@@ -169,7 +169,7 @@ If `--email` is given, the lowercased ID-token email must equal it. On mismatch,
 
 The analysis collector (`collectors/gmail_findings.py`, see [backend.md](backend.md)) also uses:
 - `GET .../messages?q=…&maxResults=1`, read only for `resultSizeEstimate`, to count sensitive categories and attachments without fetching them.
-- `GET .../settings/autoForwarding`, `GET .../settings/forwardingAddresses` and `GET .../settings/filters`, read under `gmail.readonly`. A 403 degrades to a note.
+- `GET .../settings/autoForwarding`, `GET .../settings/forwardingAddresses` and `GET .../settings/filters`. Google's API reference lists `gmail.readonly` among the accepted scopes for all three ([getAutoForwarding](https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getAutoForwarding), forwardingAddresses.list, filters.list). A 403 still degrades to a note.
 
 Subjects are metadata, but they can be sensitive ("Your lab results"). They stay on the device in the scan output (mode 0600) and must not be sent to analytics or remote services.
 
@@ -253,5 +253,5 @@ Manual check (real account): run §8 step 5 against a test-user mailbox. Confirm
 - **Microsoft (Outlook.com / Microsoft 365):** MSAL public client with PKCE; scopes `openid email offline_access Mail.Read`; Graph `/me/messages?$select=from,subject,receivedDateTime,internetMessageHeaders`. The same `AccountStore` takes `provider="microsoft"`.
 - **Incremental sync:** store `historyId` from `users.getProfile` and use `users.history.list` (athena's design).
 - **Throughput:** bounded concurrency or Gmail batch requests, with a per-user quota token bucket.
-- **Settings checks:** done in v0.2. Auto-forwarding, forwarding addresses and filters are read under `gmail.readonly`, so no separate consent step is needed. If a real account answers 403, fall back to asking for `gmail.settings.basic` incrementally.
+- **Settings checks:** done in v0.2. Auto-forwarding, forwarding addresses and filters are read under `gmail.readonly`, so no separate consent step is needed (Google's API reference lists `gmail.readonly` for each of these methods).
 - **Native app:** move the flow to Swift (ASWebAuthenticationSession + Keychain Services) per todo.md §8, keeping this protocol unchanged.

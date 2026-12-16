@@ -50,7 +50,7 @@ Contents:
 - [x] Account inventory extractor: sender domains, welcome emails, receipts, password resets
 - [x] Breach and security notice detector
 - [x] Sensitive-message classifier (in memory, labels only)
-- [x] Forwarding and filter checks (read with `gmail.readonly`, no extra scope; confirm on a real account)
+- [x] Forwarding and filter checks (read with `gmail.readonly`, which Google's API reference accepts for all three settings reads; no extra scope)
 - [x] Attachment risk scan (type and name, with optional content classification) (type and name only)
 
 ### Phase 3: Cloud files (weeks 9–13)
