@@ -1,0 +1,361 @@
+/*
+ * Exposure graph view (graph.js). Every rule is scoped under .egv, the component's root
+ * element, so nothing here reaches the rest of the page. Colours are custom properties
+ * on .egv; app.css may override them.
+ */
+
+.egv {
+  --egv-bg: #ffffff;
+  --egv-panel: rgba(255, 255, 255, 0.94);
+  --egv-text: #1f2328;
+  --egv-muted: #59636e;
+  --egv-border: #d1d9e0;
+  --egv-hover: #eef1f4;
+  --egv-edge: #8c959f;
+  --egv-edge-reused: #6e7781;
+  --egv-edge-faint: #c9d1d9;
+  --egv-edge-active: #3d444d;
+  --egv-outline: rgba(31, 35, 40, 0.55);
+  --egv-emphasis: #111111;
+  --egv-focus: #0b57d0;
+
+  /*
+   * Node colours by type, picked from the Okabe-Ito, Paul Tol and IBM colour-blind-safe
+   * sets so every pair stays apart (CIEDE2000 of at least 9.7) under simulated
+   * protanopia, deuteranopia and tritanopia, and 17 with typical colour vision. Light
+   * colours get the dark outline every node has. The legend names each colour, and
+   * pointing at a legend entry picks out that type's nodes, so colour is never the
+   * only cue.
+   */
+  --egv-c-person: #663333;
+  --egv-c-email_account: #0072b2;
+  --egv-c-service_account: #66ccee;
+  --egv-c-external_mailbox: #cc79a7;
+  --egv-c-file: #ddaa33;
+  --egv-c-folder: #f0e442;
+  --egv-c-share: #d55e00;
+  --egv-c-device: #009e73;
+  --egv-c-browser: #225555;
+  --egv-c-browser_profile: #666633;
+  --egv-c-extension: #648fff;
+  --egv-c-credential: #aa3377;
+  --egv-c-app: #332288;
+  --egv-c-setting: #bbbbbb;
+  --egv-c-other: #ffffff;
+
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  min-height: 420px;
+  overflow: hidden;
+  background: var(--egv-bg);
+  color: var(--egv-text);
+  font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.egv [hidden] {
+  display: none !important;
+}
+
+/* --- drawing --- */
+
+.egv .egv-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+  touch-action: none;
+}
+
+.egv.egv--panning .egv-svg,
+.egv.egv--dragging .egv-svg,
+.egv.egv--dragging .egv-node {
+  cursor: grabbing;
+}
+
+/* Node type to colour. The circle and the legend swatch both read --egv-type. */
+.egv .egv-t-person { --egv-type: var(--egv-c-person); }
+.egv .egv-t-email_account { --egv-type: var(--egv-c-email_account); }
+.egv .egv-t-service_account { --egv-type: var(--egv-c-service_account); }
+.egv .egv-t-external_mailbox { --egv-type: var(--egv-c-external_mailbox); }
+.egv .egv-t-file { --egv-type: var(--egv-c-file); }
+.egv .egv-t-folder { --egv-type: var(--egv-c-folder); }
+.egv .egv-t-share { --egv-type: var(--egv-c-share); }
+.egv .egv-t-device { --egv-type: var(--egv-c-device); }
+.egv .egv-t-browser { --egv-type: var(--egv-c-browser); }
+.egv .egv-t-browser_profile { --egv-type: var(--egv-c-browser_profile); }
+.egv .egv-t-extension { --egv-type: var(--egv-c-extension); }
+.egv .egv-t-credential { --egv-type: var(--egv-c-credential); }
+.egv .egv-t-app { --egv-type: var(--egv-c-app); }
+.egv .egv-t-setting { --egv-type: var(--egv-c-setting); }
+.egv .egv-t-other { --egv-type: var(--egv-c-other); }
+
+.egv .egv-node {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 0.15s;
+}
+
+.egv .egv-node-dot {
+  fill: var(--egv-type, var(--egv-c-other));
+  stroke: var(--egv-outline);
+  stroke-width: 1;
+}
+
+.egv .egv-t-other .egv-node-dot {
+  stroke-dasharray: 2 2;
+}
+
+/* A transparent, slightly larger circle, so small nodes are easy to hit. */
+.egv .egv-node-hit {
+  fill: transparent;
+  stroke: none;
+  pointer-events: all;
+}
+
+.egv .egv-node-ring {
+  fill: none;
+  stroke: none;
+  pointer-events: none;
+}
+
+.egv .egv-node--hover .egv-node-dot {
+  stroke: var(--egv-emphasis);
+  stroke-width: 2;
+}
+
+.egv .egv-node--hl .egv-node-dot {
+  stroke: var(--egv-emphasis);
+  stroke-width: 3;
+}
+
+.egv .egv-node--selected .egv-node-ring {
+  stroke: var(--egv-emphasis);
+  stroke-width: 2.5;
+}
+
+.egv .egv-node:focus-visible .egv-node-ring {
+  stroke: var(--egv-focus);
+  stroke-width: 2.5;
+  stroke-dasharray: 4 2;
+}
+
+.egv .egv-edge {
+  transition: opacity 0.15s;
+}
+
+.egv .egv-edge--hidden {
+  display: none;
+}
+
+.egv .egv-edge-line {
+  fill: none;
+  stroke: var(--egv-edge);
+  stroke-width: 1.3;
+  pointer-events: none;
+}
+
+/* A wide invisible stroke along each edge, so its tooltip is easy to reach. */
+.egv .egv-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 10;
+  pointer-events: stroke;
+}
+
+.egv .egv-e-reused_across .egv-edge-line {
+  stroke: var(--egv-edge-reused);
+  stroke-dasharray: 5 4;
+}
+
+.egv .egv-e-runs_on .egv-edge-line {
+  stroke: var(--egv-edge-faint);
+}
+
+.egv .egv-edge--active .egv-edge-line {
+  stroke: var(--egv-edge-active);
+  stroke-width: 2;
+}
+
+.egv .egv-edge--hl .egv-edge-line {
+  stroke: var(--egv-emphasis);
+  stroke-width: 3;
+}
+
+.egv .egv-marker--base path { fill: var(--egv-edge); }
+.egv .egv-marker--faint path { fill: var(--egv-edge-faint); }
+.egv .egv-marker--active path { fill: var(--egv-edge-active); }
+.egv .egv-marker--hl path { fill: var(--egv-emphasis); }
+
+/* A highlighted path: everything off the path fades, except what the pointer or selection is on. */
+.egv.egv--hl .egv-node:not(.egv-node--hl):not(.egv-node--selected):not(.egv-node--hover) {
+  opacity: 0.18;
+}
+
+.egv.egv--hl .egv-edge:not(.egv-edge--hl):not(.egv-edge--active) {
+  opacity: 0.12;
+}
+
+/* Pointing at a legend entry: only that type's nodes stay bright. */
+.egv.egv--typefocus .egv-node:not(.egv-node--typefocus) {
+  opacity: 0.12;
+}
+
+.egv.egv--typefocus .egv-edge {
+  opacity: 0.08;
+}
+
+.egv.egv--typefocus .egv-label:not(.egv-label--typefocus) {
+  opacity: 0.15;
+}
+
+.egv .egv-labels {
+  pointer-events: none;
+}
+
+.egv .egv-label {
+  display: none;
+  font-size: 11px;
+  fill: var(--egv-text);
+  stroke: var(--egv-bg);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+}
+
+.egv .egv-label--on {
+  display: inline;
+}
+
+.egv .egv-label--hl {
+  font-weight: 600;
+}
+
+/* --- controls and legend --- */
+
+.egv .egv-controls {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+}
+
+.egv .egv-btn {
+  box-sizing: border-box;
+  min-width: 30px;
+  height: 30px;
+  margin: 0;
+  padding: 0 8px;
+  border: 1px solid var(--egv-border);
+  border-radius: 6px;
+  background: var(--egv-panel);
+  color: var(--egv-text);
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.egv .egv-btn--text {
+  font-size: 12px;
+}
+
+.egv .egv-btn:hover {
+  background: var(--egv-hover);
+}
+
+.egv .egv-btn:focus-visible,
+.egv .egv-legend summary:focus-visible,
+.egv .egv-legend-item:focus-visible {
+  outline: 2px solid var(--egv-focus);
+  outline-offset: 1px;
+}
+
+.egv .egv-legend {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  box-sizing: border-box;
+  max-width: min(260px, calc(100% - 140px));
+  max-height: calc(100% - 16px);
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--egv-border);
+  border-radius: 6px;
+  background: var(--egv-panel);
+}
+
+.egv .egv-legend summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.egv .egv-legend ul {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.egv .egv-legend-item,
+.egv .egv-legend-edge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 3px;
+  border-radius: 4px;
+}
+
+.egv .egv-legend-item:hover {
+  background: var(--egv-hover);
+}
+
+.egv .egv-swatch {
+  flex: none;
+  box-sizing: border-box;
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--egv-outline);
+  border-radius: 50%;
+  background: var(--egv-type, var(--egv-c-other));
+}
+
+.egv .egv-legend-count {
+  margin-left: auto;
+  padding-left: 8px;
+  color: var(--egv-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.egv .egv-legend-line {
+  flex: none;
+  width: 28px;
+  height: 10px;
+  overflow: visible;
+}
+
+.egv .egv-legend-hint {
+  max-width: 230px;
+  margin: 6px 0 0;
+  color: var(--egv-muted);
+}
+
+.egv .egv-empty {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  color: var(--egv-muted);
+  pointer-events: none;
+}

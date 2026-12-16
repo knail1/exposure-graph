@@ -21,50 +21,52 @@ Contents:
 
 ### Phase 0: Foundations (weeks 0–2)
 - [ ] Decide on the MVP tech stack (see [§8](#8-tech-stack)) and set up the repo layout
-- [ ] Define the common finding schema (`source`, `asset`, `exposure_type`, `sensitivity`, `breadth`, `evidence`, `remediation`)
-- [ ] Define the graph schema: node types and edge types
-- [ ] Build a synthetic fixture set: a fake mailbox, a fake Drive, fake Chrome profile files, and fake macOS outputs. No real user data goes in the repo.
-- [ ] Set up CI: lint, tests, and secret scanning (`.github/workflows/`)
+- [x] Define the common finding schema (`source`, `asset`, `exposure_type`, `sensitivity`, `breadth`, `evidence`, `remediation`)
+- [x] Define the graph schema: node types and edge types ([ADR 0001](docs/adr/0001-finding-and-graph-schema.md))
+- [x] Build a synthetic fixture set: a fake mailbox, a fake Drive, fake Chrome profile files, and fake macOS outputs. No real user data goes in the repo.
+- [x] Set up CI: lint, tests, and secret scanning (`.github/workflows/`)
 - [ ] Add issue templates (bug, feature, ADR proposal) and labels per source and phase
 - [ ] Turn the checklist items below into GitHub Issues as work starts
 - [ ] Move sections 2, 3, and 6–8 of this file into `docs/design/` once they stabilize
 - [ ] Write a threat model for exposure-graph itself (see [§10](#10-security))
 
 ### Phase 1: Local macOS posture and Chrome (weeks 2–5). No OAuth needed.
-- [ ] macOS collector: FileVault, Gatekeeper, SIP, firewall, OS update level, XProtect
-- [ ] macOS collector: login items, LaunchAgents and LaunchDaemons, configuration profiles
-- [ ] macOS collector: TCC privacy permissions, with a guided Full Disk Access grant
-- [ ] Chrome collector: discover all profiles and read copies of locked files
-- [ ] Chrome collector: cookie classification by name, domain, and expiry, with no decryption
-- [ ] Chrome collector: password-check flags (leaked, weak, reused), with no decryption
-- [ ] Chrome collector: extensions and their permissions, Safe Browsing level, site permissions, version
-- [ ] Verify on a real machine that Chrome stores password-check results next to saved logins, and confirm the `sfltool dumpbtm` behavior
-- [ ] First local report: device and browser score plus ranked fixes
+- [x] macOS collector: FileVault, Gatekeeper, SIP, firewall, OS update level, XProtect
+- [x] macOS collector: login items, LaunchAgents and LaunchDaemons, configuration profiles (login items only when run as root)
+- [x] macOS collector: TCC privacy permissions, with a guided Full Disk Access grant (the CLI prints a hint; a guided grant needs the app)
+- [x] Chrome collector: discover all profiles and read copies of locked files
+- [x] Chrome collector: cookie classification by name, domain, and expiry, with no decryption
+- [x] Chrome collector: password-check flags (leaked, weak, reused), with no decryption
+- [x] Chrome collector: extensions and their permissions, Safe Browsing level, site permissions, version
+- [ ] Verify on a real machine that Chrome stores password-check results next to saved logins, and confirm the `sfltool dumpbtm` behavior (`sfltool` confirmed: it needs an administrator; the Chrome formats to check are listed in `collectors/chrome.py`)
+- [x] First local report: device and browser score plus ranked fixes (JSON from `profile run --source macos --source chrome`; no UI yet)
 
 ### Phase 2: Email (weeks 5–9)
 - [ ] Register a Google Cloud project and OAuth consent screen (testing mode, up to 100 test users)
-- [ ] Desktop OAuth flow with PKCE and loopback redirect; tokens stored in the Keychain
+- [x] Desktop OAuth flow with PKCE and loopback redirect; tokens stored in the Keychain (see `docs/specs/email-oauth-connector.md`)
+- [x] Multiple mailboxes: connect, list, remove (with revoke), and scan one or all
+- [x] Gmail metadata collector (headers only) with athena's account-signal query, retries, and backoff
 - [ ] Decide between `gmail.readonly` and `gmail.metadata` (see [§11](#11-open-questions))
-- [ ] Account inventory extractor: sender domains, welcome emails, receipts, password resets
-- [ ] Breach and security notice detector
-- [ ] Sensitive-message classifier (in memory, labels only)
-- [ ] Forwarding and filter checks (`gmail.settings.basic`)
-- [ ] Attachment risk scan (type and name, with optional content classification)
+- [x] Account inventory extractor: sender domains, welcome emails, receipts, password resets
+- [x] Breach and security notice detector
+- [x] Sensitive-message classifier (in memory, labels only)
+- [x] Forwarding and filter checks (read with `gmail.readonly`, which Google's API reference accepts for all three settings reads; no extra scope)
+- [x] Attachment risk scan (type and name, with optional content classification) (type and name only)
 
 ### Phase 3: Cloud files (weeks 9–13)
-- [ ] Google Drive collector: file metadata and permissions, with public and domain links flagged
-- [ ] OneDrive collector through Microsoft Graph: drive items and sharing permissions
-- [ ] iCloud Drive local collector: type and name sensitivity, with offloaded files handled
-- [ ] File sensitivity classifier: extension, name patterns, and optional content
-- [ ] Stale share detection by age of share and last access
+- [x] Google Drive collector: file metadata and permissions, with public and domain links flagged
+- [x] OneDrive collector through Microsoft Graph: drive items and sharing permissions
+- [x] iCloud Drive local collector: type and name sensitivity, with offloaded files handled
+- [x] File sensitivity classifier: extension, name patterns, and optional content (names and types only; content classification not built)
+- [x] Stale share detection by age of share and last access
 
 ### Phase 4: Graph, scoring, and report (weeks 12–16)
-- [ ] Build the graph from normalized findings
-- [ ] Scoring model v1: sensitivity × breadth × exploitability, with compounding along recovery paths
-- [ ] Attack-path finder: "email → reset → reused password → public file" chains
-- [ ] Exposure profile report: score, top fixes, graph view, and per-source detail
-- [ ] Remediation deep links (Drive sharing settings, Chrome password checkup, System Settings panes)
-- [ ] Rescan and diff: show what improved since the last scan
+- [x] Build the graph from normalized findings
+- [x] Scoring model v1: sensitivity × breadth × exploitability, with compounding along recovery paths ([ADR 0004](docs/adr/0004-scoring-model.md))
+- [x] Attack-path finder: "email → reset → reused password → public file" chains
+- [ ] Exposure profile report: score, top fixes, graph view, and per-source detail (the JSON profile has all of it; the views aren't built)
+- [x] Remediation deep links (Drive sharing settings, Chrome password checkup, System Settings panes)
+- [x] Rescan and diff: show what improved since the last scan (`profile diff`)
 
 ### Phase 5: Beta and launch readiness
 - [ ] Closed beta with 20–50 users, all using test-user OAuth
@@ -285,11 +287,11 @@ Why:
 - [ ] Accessibility: VoiceOver labels, keyboard navigation, Dynamic Type
 
 ### Technical design docs to write
-- [ ] Finding schema and graph schema (ADR)
-- [ ] OAuth and token lifecycle (ADR)
-- [ ] Classifier approach: rules versus on-device model (ADR)
-- [ ] Scoring model (ADR)
-- [ ] Local storage encryption (ADR)
+- [x] Finding schema and graph schema ([ADR 0001](docs/adr/0001-finding-and-graph-schema.md))
+- [x] OAuth and token lifecycle ([ADR 0002](docs/adr/0002-oauth-and-token-lifecycle.md))
+- [x] Classifier approach: rules versus on-device model ([ADR 0003](docs/adr/0003-classifier-approach.md))
+- [x] Scoring model ([ADR 0004](docs/adr/0004-scoring-model.md))
+- [x] Local storage encryption ([ADR 0005](docs/adr/0005-local-storage-encryption.md))
 
 ---
 

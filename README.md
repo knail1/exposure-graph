@@ -4,7 +4,7 @@
 
 The premise is simple: the attacker hasn't arrived yet. Instead of waiting for an incident, we scan the places where a consumer's risk accumulates and show them what an attacker would find.
 
-> **Status:** early design. Nothing is implemented yet. This README describes the intended scope, architecture, and known constraints.
+> **Status:** early. The Gmail OAuth connector and metadata collector work (multi-account); everything else is design. This README describes the intended scope, architecture, and known constraints.
 
 ---
 
@@ -28,7 +28,7 @@ Every source is opted into separately, through an OAuth grant or a local permiss
 - **Sensitive content indicators:** messages likely to hold credentials, financial statements, ID scans, tax documents, or medical information. Classification happens in memory. Only the label and message ID are stored, never the content.
 - **Phishing and scam exposure:** the volume and patterns of suspicious inbound mail.
 - **Attachment risk:** sensitive or executable attachments left in the mailbox.
-- **Auto-forwarding and filters:** forwarding addresses and filters that could leak mail silently. These are readable with the `gmail.settings.basic` scope.
+- **Auto-forwarding and filters:** forwarding addresses and filters that could leak mail silently, or hide security alerts. These are read with the same `gmail.readonly` grant, so no extra consent step is needed. If Google refuses the settings reads, the scan says so and runs its other checks.
 
 Constraints:
 - `gmail.readonly` is a Google **restricted scope**. A public app that uses it needs Google's OAuth verification and an annual third-party security assessment (CASA), and it must follow the Google API Services User Data Policy, including its Limited Use rules. Until that is done, the app is limited to test users.
@@ -149,32 +149,85 @@ Nothing important lives only in chat, email, or a private doc. If a decision was
 
 ```
 docs/
-  adr/            architecture decision records
-  design/         product spec, UX, and design notes
-src/
-  collectors/     one module per source (gmail, drive, onedrive, icloud, chrome, macos)
-  graph/          normalizer, graph model, scoring
-  report/         exposure profile output
+  adr/              architecture decision records
+  design/           product spec, UX, and design notes
+  specs/            component tech specs (e.g. email-oauth-connector.md)
+src/exposure_graph/
+  auth/             OAuth / OIDC (Google, Microsoft) and multi-account token storage
+  collectors/       one module per source (gmail, gdrive, onedrive, icloud, chrome, macos)
+  classify/         sensitivity rules for file names, mail and domains (metadata only)
+  graph/            graph model and builder, scoring, attack paths
+  report/           exposure profile and rescan diff
+  model.py          finding and collector-result schema
+  scan.py           runs the collectors and builds the profile
+  store.py          encrypted scan history (AES-256-GCM, key in the Keychain)
+  ui/               local test UI (exposure-graph ui): a 127.0.0.1 server and a static page
+  demo.py           synthetic results for the test UI's demo mode and for tests
+  cli.py            command line entry point (developer interface)
 tests/
-  fixtures/       synthetic test data only, never real user data
+  fixtures/         synthetic test data only, never real user data
 .github/
-  ISSUE_TEMPLATE/ issue templates
-  workflows/      CI (lint, tests, secret scanning)
-todo.md           plan, spec, and checklist
+  ISSUE_TEMPLATE/   issue templates
+  workflows/        CI (lint, tests, secret scanning)
+todo.md             plan, spec, and checklist
 ```
+
+## Getting started
+
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv run --extra dev pytest            # run the tests (offline)
+uv run exposure-graph --help
+```
+
+Scan this Mac and Chrome with no account connected:
+
+```bash
+uv run exposure-graph profile run --source macos --source chrome --progress
+uv run exposure-graph profile show --section top_fixes
+```
+
+Connecting accounts needs your own OAuth clients: a Google "Desktop app" client (Gmail and Drive) and a Microsoft public client (OneDrive). Setup is in [docs/specs/email-oauth-connector.md](docs/specs/email-oauth-connector.md#8-setup-to-run-against-a-real-mailbox) and [docs/specs/backend.md](docs/specs/backend.md#4-setup). Then:
+
+```bash
+uv run exposure-graph accounts add --email you@example.com --grant gmail --grant drive
+uv run exposure-graph accounts add --provider microsoft --email you@example.com
+uv run exposure-graph profile run --progress     # every source; saved encrypted
+uv run exposure-graph profile diff               # what changed since the last scan
+```
+
+The full profile, with every finding, attack path and the graph, is JSON (`profile show --section all`). [docs/specs/backend.md](docs/specs/backend.md) describes it. Raw Gmail metadata is still available with `scan gmail`.
+
+### Test UI
+
+A local web page for trying the backend: the score, findings, attack paths, the graph, key assets, scan history with comparisons, scans with live progress, and connected accounts. It's for testing, not the product UI (that will be a native macOS app).
+
+```bash
+uv run exposure-graph ui --demo    # synthetic data only: nothing on this Mac or in your accounts is read
+uv run exposure-graph ui           # your real scans and accounts
+```
+
+- It listens on 127.0.0.1 only. `--port` picks the port and `--no-browser` only prints the link.
+- The link carries a random access token, new each time the server starts.
+- Scans started from the page are saved to the same encrypted store as `profile run`, unless you untick "Save the result in the encrypted store".
+- The Accounts tab runs the same browser consent as `accounts add`. Export `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (and `MICROSOFT_CLIENT_ID`) before you start it.
+- Download JSON saves an unencrypted copy of a scan, which "Delete all scans" doesn't remove.
+- A running scan, or a sign-in still waiting on the browser, has a Cancel button on its panel.
+- Ctrl-C stops the server. A running scan is stopped first, so it removes its temporary files.
 
 ## Roadmap
 
 The full plan, product spec, and checklist are in [todo.md](todo.md).
 
-- [ ] OAuth onboarding and secure token storage (Gmail first)
-- [ ] Google Drive and OneDrive sharing collectors
-- [ ] iCloud Drive local file collector
-- [ ] Sensitivity classifiers for file types and mail categories
-- [ ] Chrome collector (cookies, password-check flags, extensions, Safe Browsing level)
-- [ ] macOS posture collector
-- [ ] Graph model and scoring engine
-- [ ] Exposure profile report with remediation guidance
+- [x] OAuth onboarding and secure token storage (Gmail first, multi-account)
+- [x] Google Drive and OneDrive sharing collectors
+- [x] iCloud Drive local file collector
+- [x] Sensitivity classifiers for file types and mail categories
+- [x] Chrome collector (cookies, password-check flags, extensions, Safe Browsing level)
+- [x] macOS posture collector
+- [x] Graph model and scoring engine, with attack paths
+- [ ] Exposure profile report with remediation guidance (JSON profile, fixes, deep links and a local test UI done; app UI not started)
 - [ ] Google OAuth verification and CASA assessment for restricted scopes
 - [ ] Continuous monitoring (re-scan and alert on new exposure)
 
