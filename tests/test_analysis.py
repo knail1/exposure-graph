@@ -154,7 +154,8 @@ def test_one_step_that_joins_two_exposures_is_a_path():
     filevault = macos_result().findings
     paths = find_attack_paths(g, filevault)
     one_step = [p for p in paths if p.nodes == [DEVICE, passport]]
-    via_google = [p for p in find_attack_paths(g, chrome_result().findings) if "service:google.com" in p.nodes]
+    chrome_paths = find_attack_paths(g, chrome_result().findings)
+    via_google = [p for p in chrome_paths if "service:google.com" in p.nodes]
     assert via_google and "your Google account, which controls alice@example.com" in (
         via_google[0].to_dict(g)["summary"])
     assert one_step and one_step[0].to_dict(g)["summary"] == 'This Mac controls "Passport scan.pdf".'
