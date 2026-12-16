@@ -10,11 +10,16 @@
     exposure-graph profile list
     exposure-graph profile diff [--from SCAN_ID] [--to SCAN_ID]
     exposure-graph profile delete (SCAN_ID | --all)
+    exposure-graph ui [--demo] [--port N] [--no-browser]
 
 This is the developer interface to the backend: everything it prints is JSON
 or tab-separated text meant for scripts and a future app, not a designed user
 experience. Full profiles hold personal data (file names, addresses); they're
 stored encrypted and written to files only with mode 0600.
+
+`ui` serves a local test page on 127.0.0.1 for running scans and reading the
+results by hand (src/exposure_graph/ui/). It prints a link with a one-time
+token; `--demo` serves synthetic data only and reads nothing on this Mac.
 
 OAuth clients come from the environment: GOOGLE_CLIENT_ID and
 GOOGLE_CLIENT_SECRET ("Desktop app" client), MICROSOFT_CLIENT_ID (public
@@ -377,6 +382,34 @@ def cmd_profile_delete(args) -> int:
     return 0
 
 
+# --- test UI ------------------------------------------------------------------
+
+
+def cmd_ui(args) -> int:
+    from .ui import serve
+    from .ui.service import DemoService, RealService
+
+    # Demo mode builds nothing that reaches the Keychain, ~/.exposure-graph or this Mac.
+    service = DemoService() if args.demo else RealService()
+    try:
+        serve(service, port=args.port, open_browser=not args.no_browser)
+    except OSError as e:  # the port is taken, or 127.0.0.1 can't be bound
+        print(f"error: couldn't start the test UI on port {args.port} ({e.strerror or type(e).__name__})",
+              file=sys.stderr)
+        return 2
+    return 0
+
+
+def _port(text: str) -> int:
+    try:
+        port = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number from 0 to 65535") from None
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("must be a number from 0 to 65535")
+    return port
+
+
 # --- parser -------------------------------------------------------------------
 
 
@@ -442,6 +475,13 @@ def main(argv: list[str] | None = None) -> int:
     delete.add_argument("scan_id", nargs="?")
     delete.add_argument("--all", action="store_true")
     delete.set_defaults(func=cmd_profile_delete)
+
+    ui = sub.add_parser("ui", help="serve the local test UI on 127.0.0.1 (a developer harness)")
+    ui.add_argument("--demo", action="store_true",
+                    help="serve synthetic data only; nothing on this Mac or in your accounts is read")
+    ui.add_argument("--port", type=_port, default=0, help="port on 127.0.0.1 (default: any free port)")
+    ui.add_argument("--no-browser", action="store_true", help="print the link without opening a browser")
+    ui.set_defaults(func=cmd_ui)
 
     args = p.parse_args(argv)
     try:

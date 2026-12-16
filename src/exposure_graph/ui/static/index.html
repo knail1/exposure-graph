@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>Exposure Graph - test UI</title>
+  <!-- An empty icon, so the browser doesn't ask the server for /favicon.ico. -->
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/graph.css">
+  <script defer src="/static/graph.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <h1>Exposure Graph - test UI</h1>
+      <span id="mode-badge" class="badge" hidden></span>
+      <span id="mode-note" class="mode-note" hidden>All data on this page is synthetic.</span>
+    </div>
+    <div id="viewing" class="viewing" aria-live="polite">No scan loaded</div>
+    <div id="job-indicator" class="job-indicator" role="status" hidden></div>
+    <button type="button" id="download-json" disabled>Download JSON</button>
+  </header>
+
+  <nav class="tabbar" aria-label="Views">
+    <div id="tabs" role="tablist" aria-label="Views">
+      <button type="button" role="tab" id="tab-overview" data-view="overview" aria-controls="view" aria-selected="true" tabindex="0">Overview</button>
+      <button type="button" role="tab" id="tab-findings" data-view="findings" aria-controls="view" aria-selected="false" tabindex="-1">Findings</button>
+      <button type="button" role="tab" id="tab-paths" data-view="paths" aria-controls="view" aria-selected="false" tabindex="-1">Attack paths</button>
+      <button type="button" role="tab" id="tab-graph" data-view="graph" aria-controls="view" aria-selected="false" tabindex="-1">Graph</button>
+      <button type="button" role="tab" id="tab-assets" data-view="assets" aria-controls="view" aria-selected="false" tabindex="-1">Key assets</button>
+      <button type="button" role="tab" id="tab-history" data-view="history" aria-controls="view" aria-selected="false" tabindex="-1">History</button>
+      <button type="button" role="tab" id="tab-scan" data-view="scan" aria-controls="view" aria-selected="false" tabindex="-1">Scan</button>
+      <button type="button" role="tab" id="tab-accounts" data-view="accounts" aria-controls="view" aria-selected="false" tabindex="-1">Accounts</button>
+    </div>
+  </nav>
+
+  <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+  <noscript>
+    <p class="noscript">This page needs JavaScript. Open the link printed by exposure-graph ui in a browser with JavaScript turned on.</p>
+  </noscript>
+
+  <main id="main">
+    <div id="view" role="tabpanel" aria-labelledby="tab-overview" tabindex="-1">
+      <p class="muted">Loading&hellip;</p>
+    </div>
+  </main>
+
+  <footer class="app-footer">Local only. Your data never leaves this Mac.</footer>
+</body>
+</html>
