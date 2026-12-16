@@ -14,7 +14,7 @@ from exposure_graph.model import (
     Breadth, CollectorResult, Effort, Finding, Remediation, ScanContext, SourceStatus,
 )
 from exposure_graph.report.diff import diff_profiles
-from exposure_graph.report.profile import PROFILE_SCHEMA, build_profile
+from exposure_graph.report.profile import PROFILE_SCHEMA, build_profile, top_fixes
 from exposure_graph.scan import scan
 from exposure_graph.store import ProfileStore
 
@@ -66,7 +66,7 @@ def chrome_result():
     reused = Finding(
         "chrome", "reused_passwords", "2 saved passwords are reused", profile, 0.7, Breadth.DOMAIN, 0.6,
         Remediation("Make each reused password unique", "chrome://password-manager/checkup", Effort.MEDIUM),
-        key="Default")
+        key="Default", entry_points=(CRED_SPOTIFY, CRED_GOOGLE))
     return CollectorResult("chrome", findings=[leaked, reused], nodes=nodes, edges=edges)
 
 
@@ -135,11 +135,41 @@ def test_attack_path_from_leaked_password_reaches_the_mailbox():
     assert to_mail, [p.nodes for p in paths]
     d = to_mail[0].to_dict(g)
     assert d["steps"][0]["node"] == CRED_SPOTIFY and d["steps"][1]["via"] == "reused_across"
-    assert "uses the same password as" in d["summary"] and len(d["steps"]) <= 7
-    # never ends on a stepping stone
+    assert "is the same as" in d["summary"] and len(d["steps"]) <= 7
+    # never ends on a stepping stone, and never just restates a finding in one step
     assert all(g.nodes[p.nodes[-1]].type != NodeType.CREDENTIAL for p in paths)
-    public = [p for p in paths if p.nodes == [SHARE, TAX]]  # starts where the outsider stands: the link
-    assert public and public[0].to_dict(g)["summary"] == 'Anyone with the link opens "2023 Tax Return.pdf".'
+    assert all(len(p.nodes) >= 3 for p in paths)
+    assert not [p for p in paths if p.nodes == [SHARE, TAX]]  # the public-file finding already says this
+
+
+def test_paths_start_where_the_outsider_stands():
+    """A finding on a file starts at the public link (share → file → ...), not at the file."""
+    results = all_results()
+    g, _ = build_graph(results)
+    g.add_node(Node("service:irs.gov", NodeType.SERVICE_ACCOUNT, "irs.gov"))
+    g.add_edge(Edge(TAX, "service:irs.gov", EdgeType.HAS_ACCESS_TO))  # say the file held a login
+    public = [f for f in drive_result().findings]
+    paths = find_attack_paths(g, public)
+    assert [p.nodes for p in paths] == [[SHARE, TAX, "service:irs.gov"]]
+    assert paths[0].to_dict(g)["summary"] == (
+        'Anyone with the link opens "2023 Tax Return.pdf", which can read your irs.gov account.')
+
+
+def test_entry_points_decide_where_paths_start():
+    g, _ = build_graph(all_results())
+    profile = "browser_profile:chrome:Default"
+    camera = Finding("chrome", "sites_with_camera_access", "3 sites can use your camera", profile, 0.5,
+                     Breadth.PEOPLE, 0.9, Remediation("Remove camera access"), entry_points=())
+    reuse = Finding("chrome", "reused_passwords", "You reuse a password", profile, 1.0, Breadth.PUBLIC, 0.6,
+                    Remediation("Make each reused password unique"), entry_points=[CRED_GOOGLE])
+    assert find_attack_paths(g, [camera]) == []  # a setting on the profile isn't a way into it
+    paths = find_attack_paths(g, [reuse])
+    assert paths and {p.nodes[0] for p in paths} == {CRED_GOOGLE}
+    assert any(p.nodes[-1] == EMAIL for p in paths)
+    assert Finding.from_dict(reuse.to_dict()).entry_points == (CRED_GOOGLE,)
+    assert Finding.from_dict(camera.to_dict()).entry_points == ()
+    plain = Finding.from_dict({k: v for k, v in reuse.to_dict().items() if k != "entry_points"})
+    assert plain.entry_points is None  # profiles saved before this field still load
 
 
 def test_profile_shape_score_and_top_fixes():
@@ -149,11 +179,27 @@ def test_profile_shape_score_and_top_fixes():
     assert set(profile["score"]["by_source"]) == {"gmail", "chrome", "gdrive", "macos"}
     assert profile["summary"].startswith("Your biggest risk: ")
     fixes = profile["top_fixes"]
-    assert 1 <= len(fixes) <= 5 and all(f["impact"] > 0 for f in fixes)
+    assert 1 <= len(fixes) <= 5 and all(f["impact"] > 0 and 0 < f["share"] <= 100 for f in fixes)
     assert any(f["action"] == "Change your password for spotify.com" for f in fixes)
     assert profile["findings"][0]["risk"] >= profile["findings"][-1]["risk"]
     assert profile["attack_paths"] and profile["key_assets"][0]["node"] in (EMAIL, "service:google.com")
     assert profile["sources"]["gmail"]["stats"] == {"messages_scanned": 40}
+
+
+def test_fix_shares_add_up_and_survive_saturation():
+    results = all_results()
+    g, _ = build_graph(results)
+    findings = [f for r in results for f in r.findings]
+    # Pile on 30 leaked passwords: the score saturates near 100, but shares still rank and sum.
+    for i in range(30):
+        findings.append(Finding("chrome", "leaked_password", f"Password {i} leaked", CRED_SPOTIFY, 0.8,
+                                Breadth.PUBLIC, 1.0, Remediation(f"Change password {i}"), key=str(i)))
+    paths = find_attack_paths(g, findings)
+    every = top_fixes(findings, paths, n=1000)
+    assert exposure_score([f.risk for f in findings], [p.risk for p in paths]) > 99
+    # each share is rounded to 0.1, so the total may drift by up to 0.05 per fix
+    assert sum(f["share"] for f in every) == pytest.approx(100, abs=0.05 * len(every))
+    assert len(every) == len({(f.remediation.action, f.remediation.url) for f in findings})
 
 
 def test_fixing_things_lowers_the_score():

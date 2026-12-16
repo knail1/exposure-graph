@@ -16,13 +16,18 @@ todo.md §6 drafted "sensitivity × breadth × exploitability, with compounding 
    The own value is 0.6 for a mailbox, 0.3 for a third-party account, 0.5 for a device, 0.3 for a browser profile, 0.2 for a credential, and the classifier score for a file. A mailbox that recovers 30 accounts ends up near 1.0. Cycles, such as reused passwords or an identity provider that is also the mailbox, are cut where they close.
 3. **Attack paths** start at footholds: findings an outsider can use. A finding counts as a foothold if its breadth is `people`, `domain`, or `public`, or if it's `local` with exploitability ≥ 0.6, such as an unencrypted disk. Private findings, like sensitive mail in your own mailbox, are impact, not footholds.
    - A path starts where the outsider stands: at the public link, not the file.
+   - A finding can name its entry points (`Finding.entry_points`). A per-profile password-reuse finding starts at the reused credentials. A setting stored on a node names none: "14 sites can use your camera" is stored on the Chrome profile, but those sites don't control the profile's saved passwords.
+   - A path chains at least two steps. A one-step path (leaked password → its site, link → file) only restates its finding, and counting it again would double the same risk in the score.
    - It ends only at real targets (a mailbox, a third-party account, a file, a device), never at a stepping stone such as a saved password.
    - The search is best-first over the product of edge weights, with at most 7 nodes per path, two paths per foothold, and one per target.
    - Path risk = foothold likelihood × Π edge weights × V(target).
 4. **Exposure score** (0 means nothing found, 100 means severe; higher is worse):
    `100 × (1 − Π_findings (1 − 0.35·risk) × Π_paths (1 − 0.25·path risk))`.
    Per-source scores use the same formula over that source's findings.
-5. **Top fixes** group findings by remediation (action and link). They're ranked by impact, the points the score drops if the whole group is fixed (including the paths it opens), divided by effort cost (low 1, medium 1.5, high 2.5).
+5. **Top fixes** group findings by remediation (action and link). Each fix reports two numbers:
+   - `share`: the percent of total exposure it removes, as its part of −ln(1 − score/100), including the paths its findings open. Shares across all fixes add up to 100.
+   - `impact`: the points the score drops.
+   Fixes are ranked by share divided by effort cost (low 1, medium 1.5, high 2.5). Share is used rather than impact because the score saturates: at 98, the most critical fix moves the score by only a point or two, while its share still says it removes a fifth of the exposure.
 
 ## Consequences
 

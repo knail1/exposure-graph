@@ -13,12 +13,13 @@ removals bump it.
 
 from __future__ import annotations
 
+import math
 from typing import Iterable, Sequence
 
 from ..graph.builder import build_graph
 from ..graph.model import EdgeType, Graph, NodeType
 from ..graph.paths import AttackPath, describe, find_attack_paths
-from ..graph.scoring import exposure_score, node_values, source_scores
+from ..graph.scoring import FINDING_WEIGHT, PATH_WEIGHT, exposure_score, node_values, source_scores
 from ..model import CollectorResult, Effort, Finding, Severity
 
 PROFILE_SCHEMA = "exposure-graph.profile.v1"
@@ -92,17 +93,31 @@ def summary_sentence(findings: Sequence[Finding]) -> str:
         return "We didn't find anything that needs fixing."
     top = max(findings, key=lambda f: (f.risk, f.id))
     more = sum(1 for f in findings if f.exposure_type == top.exposure_type) - 1
-    tail = f" ({more} more like this)" if more > 0 else ""
+    tail = f", plus {more} more like it" if more > 0 else ""
     return f"Your biggest risk: {top.title.rstrip('.')}{tail}."
 
 
-def top_fixes(findings: Sequence[Finding], paths: Sequence[AttackPath], n: int = 5) -> list[dict]:
-    """Group findings by their fix and rank by score impact per unit of effort.
+def _log_exposure(finding_risks: Iterable[float], path_risks: Iterable[float]) -> float:
+    """−ln of the chance that no exposure is used: additive across findings, unlike the score."""
+    total = 0.0
+    for r in finding_risks:
+        total -= math.log1p(-FINDING_WEIGHT * r)
+    for r in path_risks:
+        total -= math.log1p(-PATH_WEIGHT * r)
+    return total
 
-    Impact is how many points the overall score drops if every finding in the
-    group is fixed, including the attack paths those findings open.
+
+def top_fixes(findings: Sequence[Finding], paths: Sequence[AttackPath], n: int = 5) -> list[dict]:
+    """Group findings by their fix and rank by the share of exposure removed per unit of effort.
+
+    - share: percent of total exposure the fix removes, including the attack
+      paths its findings open. Shares of all fixes add up to 100, and they
+      stay meaningful when the score is near 100, where any single fix moves
+      the score by only a point or two.
+    - impact: how many points the overall score drops if the fix is done.
     """
     base = exposure_score([f.risk for f in findings], [p.risk for p in paths])
+    total = _log_exposure([f.risk for f in findings], [p.risk for p in paths])
     groups: dict[tuple[str, str | None], list[Finding]] = {}
     for f in findings:
         groups.setdefault((f.remediation.action, f.remediation.url), []).append(f)
@@ -117,23 +132,27 @@ def top_fixes(findings: Sequence[Finding], paths: Sequence[AttackPath], n: int =
         top = max(group, key=lambda f: (f.risk, f.id))
         effort = max((f.remediation.effort for f in group), key=lambda e: EFFORT_COST[e])
         impact = round(base - without, 1)
+        removed = _log_exposure([f.risk for f in group], [p.risk for p in paths if p.entry_finding.id in ids])
+        share = 100.0 * removed / total if total > 0 else 0.0
         fixes.append({
             "action": action,
             "url": url,
             "effort": effort.value,
             "detail": top.remediation.detail,
             "impact": impact,
+            "share": round(share, 1),
             "severity": max((f.severity for f in group), key=lambda s: s.rank).value,
             "title": top.title if len(group) == 1 else f"{top.title} (+{len(group) - 1} related)",
             "why": top.why,
             "sources": sorted({f.source for f in group}),
             "finding_ids": sorted(ids),
-            "_rank": (impact / EFFORT_COST[effort], top.risk),
+            "_rank": (share / EFFORT_COST[effort], top.risk),
         })
     fixes.sort(key=lambda x: (-x["_rank"][0], -x["_rank"][1], x["action"]))
-    for fx in fixes:
+    ranked = [fx for fx in fixes if fx["_rank"][0] > 0][:n]
+    for fx in ranked:
         del fx["_rank"]
-    return [fx for fx in fixes if fx["impact"] > 0][:n]
+    return ranked
 
 
 def annotate_history(finding_dicts: list[dict], previous: dict | None, now: float) -> None:

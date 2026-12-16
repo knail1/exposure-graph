@@ -15,6 +15,7 @@ Six collectors (macOS, Chrome, iCloud Drive, Gmail, Google Drive, OneDrive) repo
 - `risk = sensitivity × breadth weight × exploitability`, each 0..1. Breadth is `local` (0.6), `private` (0.3), `people` (0.5), `domain` (0.7), or `public` (1.0).
 - Severity follows from risk: critical ≥ 0.7, high ≥ 0.4, medium ≥ 0.2, low ≥ 0.05, else info.
 - A finding without a remediation is rejected when it's constructed. This enforces the UX rule "every finding has a next step" (todo.md §3).
+- `entry_points` (optional) says where an outsider starts an attack path because of the finding. By default it's the asset. An empty list means the finding is not a way in, such as a setting stored on a browser profile. Otherwise it names other nodes, such as the reused credentials behind one per-profile reuse finding (ADR 0004).
 - The id is a hash of `source | exposure_type | asset | key`. It doesn't depend on wording or scores, so a rescan can tell new findings from resolved ones.
 - Evidence holds metadata only: counts, flags, and ids. No message bodies, file contents, cookie values, passwords, or saved usernames.
 - Homogeneous low-level items are aggregated into one finding ("14 sites can use your camera"). Individually actionable risky items stay separate, such as one finding per publicly shared sensitive file, capped per account.

@@ -21,7 +21,14 @@ Mac) and follows attack edges to an asset worth having.
   would always win and hide where the chain actually goes.
 - Paths start where the outsider stands. A finding on a publicly linked file
   starts its path at the link (share → file); a finding about forwarded mail
-  starts at the external mailbox that receives it.
+  starts at the external mailbox that receives it. A finding can also name
+  its entry points: a per-profile password-reuse finding starts at the reused
+  credentials, and a hygiene setting stored on a node (sites allowed to use
+  the camera) names none, so it never starts a path.
+
+- Paths chain at least two steps. One step (leaked password → its site, link
+  → file) is what the finding itself says; counting it again as a path would
+  double the same risk in the score.
 
 Search: from each start, a best-first search maximizing the product of edge
 weights (all ≤ 1, so it's Dijkstra on −log w), at most MAX_NODES nodes per
@@ -41,6 +48,7 @@ from .model import EdgeType, Graph, Node, NodeType, traversable
 from .scoring import node_values
 
 MAX_NODES = 7
+MIN_NODES = 3  # a one-step "path" only restates its finding, and would count the same risk twice
 LOCAL_FOOTHOLD_MIN_EXPLOITABILITY = 0.6
 MIN_PATH_RISK = 0.02
 
@@ -59,7 +67,7 @@ VERB: dict[EdgeType, str] = {
     EdgeType.RECOVERS: "can reset the password of",
     EdgeType.CONTROLS: "controls",
     EdgeType.AUTHENTICATES: "signs in to",
-    EdgeType.REUSED_ACROSS: "uses the same password as",
+    EdgeType.REUSED_ACROSS: "is the same as",
     EdgeType.STORES: "stores",
     EdgeType.HAS_SESSION: "is signed in to",
     EdgeType.HAS_ACCESS_TO: "can read",
@@ -68,6 +76,10 @@ VERB: dict[EdgeType, str] = {
     EdgeType.RECEIVES_MAIL_OF: "receives the mail of",
     EdgeType.GRANTED: "has access on",
 }
+
+
+def entry_nodes(f: Finding) -> tuple[str, ...]:
+    return (f.asset,) if f.entry_points is None else f.entry_points
 
 
 def foothold_likelihood(f: Finding) -> float:
@@ -141,23 +153,25 @@ def find_attack_paths(
 ) -> list[AttackPath]:
     values = node_values(graph) if values is None else values
 
-    # Best foothold finding per node.
+    # Best foothold finding per entry node.
     footholds: dict[str, tuple[float, Finding]] = {}
     for f in findings:
         likelihood = foothold_likelihood(f)
-        if likelihood > 0 and f.asset in graph:
-            if f.asset not in footholds or likelihood > footholds[f.asset][0]:
-                footholds[f.asset] = (likelihood, f)
+        if likelihood <= 0:
+            continue
+        for node in entry_nodes(f):
+            if node in graph and (node not in footholds or likelihood > footholds[node][0]):
+                footholds[node] = (likelihood, f)
 
     candidates: list[AttackPath] = []
-    for asset, (likelihood, finding) in sorted(footholds.items()):
-        starts = [asset] + sorted(
-            e.src for e in graph.in_edges(asset)
+    for entry, (likelihood, finding) in sorted(footholds.items()):
+        starts = [entry] + sorted(
+            e.src for e in graph.in_edges(entry)
             if e.type in OUTSIDER_EDGES and e.src not in footholds
         )
         for start in starts:
             for target, (product, nodes, edges) in _best_paths_from(graph, start).items():
-                if target == start or not is_target(graph.nodes[target]):
+                if len(nodes) < MIN_NODES or not is_target(graph.nodes[target]):
                     continue
                 risk = round(likelihood * product * values.get(target, 0.0), 4)
                 if risk >= MIN_PATH_RISK:

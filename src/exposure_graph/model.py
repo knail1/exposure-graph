@@ -119,9 +119,15 @@ class Finding:
     why: str = ""  # one line: why it matters
     evidence: dict[str, Any] = field(default_factory=dict)  # metadata only: counts, flags, ids
     key: str = ""  # disambiguates several findings of one type on one asset
+    # Where an outsider starts an attack path because of this finding (see graph/paths.py).
+    # None: the asset itself. (): not a way in, such as a hygiene setting stored on the asset.
+    # Ids: other nodes, such as the reused credentials behind a per-profile reuse finding.
+    entry_points: tuple[str, ...] | None = None
 
     def __post_init__(self):
         self.breadth = Breadth(self.breadth)
+        if self.entry_points is not None:
+            self.entry_points = tuple(self.entry_points)
         for name in ("sensitivity", "exploitability"):
             v = getattr(self, name)
             if not 0.0 <= float(v) <= 1.0:
@@ -162,6 +168,7 @@ class Finding:
             "severity": self.severity.value,
             "evidence": self.evidence,
             "remediation": self.remediation.to_dict(),
+            "entry_points": None if self.entry_points is None else list(self.entry_points),
         }
 
     @classmethod
@@ -178,6 +185,7 @@ class Finding:
             why=d.get("why", ""),
             evidence=dict(d.get("evidence", {})),
             key=d.get("key", ""),
+            entry_points=d.get("entry_points"),
         )
 
 
