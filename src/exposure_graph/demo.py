@@ -948,25 +948,39 @@ class DemoCollector:
             self._sleep(self.delay)
 
 
+# The macOS collector's stages, in order, and checks_run after each (16 of its 17 checks: the OS version
+# first, then 9 settings, 2 update checks, privacy, launch items (login items need an administrator, see
+# _MAC_NOTES), profiles and apps), as collectors/macos.py reports them.
+_MAC_STAGES = (("settings", 10), ("updates", 12), ("privacy", 13), ("startup_items", 14), ("profiles", 15),
+               ("apps", 16))
+
+
 def _stages(result: CollectorResult) -> list[tuple[str, dict[str, int]]]:
-    """Progress a real scan of this source would report (scan.run_collectors adds starting and done)."""
+    """Progress a real scan of this source would report, in the same order with the same stage names.
+
+    scan.run_collectors adds "starting" before these and its own "done" after them; the macOS, Chrome
+    and Gmail collectors also end with a "done" of their own, as the real ones do.
+    """
     s = result.stats
     if result.source == "macos":
-        out, findings = [], 0
-        for stage, checks_run, makes in (("settings", 10, {"settings"}), ("updates", 12, {"updates"}),
-                                         ("privacy", 13, {"privacy"}), ("apps", 16, {"startup_items"})):
-            findings += sum(1 for f in result.findings if _MAC_STAGE.get(f.exposure_type) in makes)
+        out = []
+        for i, (stage, checks_run) in enumerate(_MAC_STAGES):
+            so_far = {name for name, _ in _MAC_STAGES[:i + 1]}
+            findings = sum(1 for f in result.findings if _MAC_STAGE.get(f.exposure_type) in so_far)
             out.append((stage, {"checks_run": checks_run, "findings": findings}))
-        return out
+        return out + [("done", {"findings": len(result.findings)})]
     if result.source == "chrome":
-        return [("profiles", {"profiles": s["profiles"]}),
-                ("profile", {"scanned": s["profiles"], "profiles": s["profiles"]}), ("version", {})]
+        profiles = s["profiles"]
+        return [("profiles", {"profiles": profiles}),
+                *[("profile", {"scanned": i, "profiles": profiles}) for i in range(1, profiles + 1)],
+                ("version", {}), ("done", {"profiles": profiles, "findings": len(result.findings)})]
     if result.source == "icloud":
         return [("walking", {"files": n}) for n in range(1000, s["files"] + 1, 1000)]
     if result.source == "gmail":
+        found = {"messages": s["messages_scanned"], "accounts_found": s["services_found"]}
         return [("listing", {"messages": 0, "accounts_found": 0}),
                 ("classifying", {"messages": 1000, "accounts_found": 12}),
-                ("classifying", {"messages": s["messages_scanned"], "accounts_found": s["services_found"]})]
+                ("classifying", found), ("done", found)]
     listed = s["files"] + s["folders"]
     if result.source == "gdrive":
         return [("listing", {"files": 1000}), ("listing", {"files": listed})]

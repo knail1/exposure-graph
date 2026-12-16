@@ -256,15 +256,53 @@ def test_collectors_report_progress_and_return_the_demo_results(tmp_path):
     for result in results:
         mine = [e for e in events if e.source == result.source]
         assert mine[0].stage == "starting" and mine[-1].stage == "done"
-        assert mine[-1].counts == {"findings": len(result.findings)}
+        assert mine[-1].counts == {"findings": len(result.findings)}  # from scan.run_collectors
         stages = mine[1:-1]
-        assert 2 <= len(stages) <= 4, result.source
+        assert 2 <= len(stages) <= 8, result.source
         for e in stages:
-            assert e.stage not in ("starting", "done")
+            assert e.stage != "starting"
             assert all(isinstance(v, int) and v >= 0 for v in e.counts.values())
     mac_stages = [e for e in events if e.source == "macos"][1:-1]
     found = [e.counts["findings"] for e in mac_stages]
     assert found == sorted(found) and found[-1] == len(results[0].findings)
+
+
+@pytest.mark.parametrize("after_fixes", [False, True])
+def test_progress_has_the_real_collectors_stages_in_their_order(tmp_path, after_fixes):
+    """The stages collectors/macos.py, chrome.py and gmail_findings.py report, with the collector's own
+    "done" before scan.run_collectors' (the page's event log shows both)."""
+    events = []
+    results = run_collectors(demo.demo_collectors(now=NOW, after_fixes=after_fixes),
+                             demo_context(events, tmp_path / "nowhere"))
+    by_source = {r.source: r for r in results}
+
+    def stages(source):
+        return [(e.stage, e.counts) for e in events if e.source == source]
+
+    mac = by_source["macos"]
+    assert [stage for stage, _ in stages("macos")] == [
+        "starting", "settings", "updates", "privacy", "startup_items", "profiles", "apps", "done", "done"]
+    assert [c["checks_run"] for _, c in stages("macos")[1:7]] == [10, 12, 13, 14, 15, 16]
+    assert stages("macos")[6][1]["checks_run"] == mac.stats["checks_run"]
+    assert [c["findings"] for _, c in stages("macos")[1:]] == [5, 7, 8, 9, 9, 9, 9, 9] == sorted(
+        [c["findings"] for _, c in stages("macos")[1:]])
+    assert len(mac.findings) == 9
+
+    chrome = by_source["chrome"]
+    profiles = chrome.stats["profiles"]
+    assert stages("chrome") == [
+        ("starting", {}), ("profiles", {"profiles": profiles}),
+        *[("profile", {"scanned": i, "profiles": profiles}) for i in range(1, profiles + 1)],
+        ("version", {}), ("done", {"profiles": profiles, "findings": len(chrome.findings)}),
+        ("done", {"findings": len(chrome.findings)})]
+
+    gmail = by_source["gmail"]
+    found = {"messages": gmail.stats["messages_scanned"], "accounts_found": gmail.stats["services_found"]}
+    assert [stage for stage, _ in stages("gmail")] == [
+        "starting", "listing", "classifying", "classifying", "done", "done"]
+    assert stages("gmail")[-2:] == [("done", found), ("done", {"findings": len(gmail.findings)})]
+    for source in ("icloud", "gdrive", "onedrive"):  # these report no "done" of their own
+        assert [stage for stage, _ in stages(source)].count("done") == 1, source
 
 
 def test_collectors_take_a_subset_in_the_standard_order():

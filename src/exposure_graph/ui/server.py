@@ -169,7 +169,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._drain_body()
 
     def _route(self) -> None:
-        if self.request_version == "HTTP/0.9":  # no headers to carry the policy, so refuse
+        if self.request_version == "HTTP/0.9":  # refused; _send answers it as HTTP/1.0, with the policy
             raise BadRequest("HTTP/1.0 or later is required.")
         self._check_host()
         self._check_origin()
@@ -299,6 +299,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, body: bytes, content_type: str,
               headers: dict[str, str] | None = None) -> None:
         self._responded = True
+        if self.request_version == "HTTP/0.9":
+            # The request line didn't parse (http.server still has its HTTP/0.9 default), or it was
+            # HTTP/0.9. send_response and send_header would then write nothing, leaving a bare body
+            # without the policy headers, so answer as HTTP/1.0 like every other reply.
+            self.request_version = "HTTP/1.0"
         self.send_response(status)
         for name, value in SECURITY_HEADERS.items():
             self.send_header(name, value)

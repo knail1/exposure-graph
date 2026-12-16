@@ -14,6 +14,8 @@ import re
 import socket
 import threading
 import time
+import urllib.parse
+import urllib.request
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,16 +28,18 @@ from exposure_graph.auth import accounts as accounts_mod
 from exposure_graph.auth import google, microsoft
 from exposure_graph.auth.accounts import Account, AccountStore, MemoryBackend
 from exposure_graph.auth.oauth import Identity, TokenSet
-from exposure_graph.model import Breadth, CollectorResult, Finding, Remediation
-from exposure_graph.store import ProfileStore
+from exposure_graph.model import Breadth, CollectorResult, Finding, Remediation, SourceStatus
+from exposure_graph.store import ProfileStore, StoreError
 from exposure_graph.ui import server as ui_server_module
 from exposure_graph.ui import service as service_mod
 from exposure_graph.ui.server import CSP, SECURITY_HEADERS, UIServer, make_server
 from exposure_graph.ui.service import DemoService, MemoryProfileStore, RealService
+from fixtures.fake_google import USER_SUB, FakeHttp, json_response, make_id_token, query
 
 TOKEN = "test-token-0123456789abcdef"
 SETTINGS_LINK = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
-SECRETS = ("refresh-secret", "access-secret")
+SECRETS = ("refresh-secret", "access-secret", "desktop-client-secret")
+GOOGLE_CLIENT = google.ClientConfig("cid.apps.example", "desktop-client-secret")
 
 
 # --- a client and a server per test ---------------------------------------------------
@@ -190,7 +194,8 @@ class Stub:
             assert self.env.gate.wait(10)
         if self.name in self.env.boom:
             raise RuntimeError("secret detail /Users/someone/Library token=abc")
-        return CollectorResult(self.name, findings=[_finding()] if self.name == "macos" else [])
+        found = self.name == "macos" and self.name not in self.env.clean
+        return CollectorResult(self.name, findings=[_finding()] if found else [])
 
 
 @pytest.fixture
@@ -201,8 +206,8 @@ def real(tmp_path):
         backend=backend, home=home,
         accounts=AccountStore(backend, home=home), profiles=ProfileStore(backend, home=home),
         google_flow=FakeFlow(), microsoft_flow=FakeFlow("carol@example.com", "sub-carol"),
-        google_client=google.ClientConfig("cid.apps.example"), microsoft_client=microsoft.ClientConfig("mid"),
-        revoked=[], opened=[], built=[], boom=set(), gate=None, factory_error=None,
+        google_client=GOOGLE_CLIENT, microsoft_client=microsoft.ClientConfig("mid"),
+        revoked=[], opened=[], built=[], boom=set(), clean=set(), gate=None, factory_error=None,
     )
 
     def factory(sources, accounts, store, google_client, microsoft_client, args):
@@ -421,6 +426,23 @@ def test_methods_and_unknown_paths(serve):
     assert reply.startswith(b"HTTP/1.0 414 ") and b'{"error": "The request line is too long."}' in reply
 
 
+@pytest.mark.parametrize("line", [b"GET / HTTP/2.0", b"GET / FOO/1.1", b"GET / HTTP/1.1.1", b"GET",
+                                  b"POST /api/scans", b"GET / HTTP/1.1 extra", b"GET /"])
+def test_unparsable_request_lines_still_get_the_security_headers(serve, line):
+    """http.server refuses these before it has read an HTTP version, and "GET /" is HTTP/0.9, which the
+    router refuses. Each reply is still an HTTP/1.0 status line with every policy header, not a bare body."""
+    client = serve(MemoryOnly())
+    # Send only what the server reads (an HTTP/0.9 request goes on to read headers), so the
+    # connection closes cleanly after the reply.
+    reply = client.raw(line + (b"\r\n\r\n" if line == b"GET /" else b"\r\n"))
+    head, _, body = reply.partition(b"\r\n\r\n")
+    assert re.match(rb"HTTP/1\.0 (400|505) ", head), reply[:80]
+    for name, value in SECURITY_HEADERS.items():
+        assert f"{name}: {value}".encode() in head, name
+    assert b"Content-Type: application/json; charset=utf-8" in head
+    assert json.loads(body)["error"]
+
+
 class Exploding(MemoryOnly):
     def state(self):
         raise RuntimeError("secret detail /Users/someone/Library token=abc")
@@ -443,6 +465,7 @@ def test_errors_never_leak_exception_text_or_tracebacks(serve, capfd):
 
 def test_demo_state(serve, monkeypatch):
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "cid.apps.example")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "desktop-client-secret")
     monkeypatch.delenv("MICROSOFT_CLIENT_ID", raising=False)
     client = serve(DemoService(delay=0))
     state = client.get("/api/state").json()
@@ -450,8 +473,10 @@ def test_demo_state(serve, monkeypatch):
     assert state["sources"] == ["macos", "chrome", "icloud", "gmail", "gdrive", "onedrive"]
     assert state["local_sources"] == ["macos", "chrome", "icloud"]
     assert state["account_sources"] == ["gmail", "gdrive", "onedrive"]
-    # As the contract says: whether the client id variables are set, in demo mode too.
+    # As the contract says: whether the client variables are set, in demo mode too.
     assert state["clients"] == {"google": True, "microsoft": False}
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET")  # Google needs the secret as well as the id
+    assert client.get("/api/state").json()["clients"] == {"google": False, "microsoft": False}
     assert state["job"] is None
     assert {a["provider"] for a in state["accounts"]} == {"google", "microsoft"}
     for account in state["accounts"]:
@@ -461,8 +486,10 @@ def test_demo_state(serve, monkeypatch):
     scans = state["scans"]
     assert len(scans) == 2 and scans[0]["created_at"] > scans[1]["created_at"]
     for s in scans:
-        assert set(s) == {"scan_id", "created_at", "saved", "score"}
+        assert set(s) == {"scan_id", "created_at", "saved", "score", "sources"}
         assert s["saved"] is True and isinstance(s["score"], float)
+        assert s["sources"] == {"macos": "partial", "chrome": "ok", "icloud": "ok", "gmail": "ok",
+                                "gdrive": "ok", "onedrive": "partial"}
 
 
 def test_demo_scan_job_runs_and_its_profile_is_served(serve):
@@ -476,7 +503,8 @@ def test_demo_scan_job_runs_and_its_profile_is_served(serve):
     assert job["message"].startswith("Scan finished: score ")
     assert {(e["source"], e["stage"]) for e in job["events"]} >= {("macos", "starting"), ("macos", "done"),
                                                                  ("gmail", "starting"), ("gmail", "done")}
-    assert all(set(e) == {"source", "stage", "counts", "t"} for e in job["events"])
+    assert all(set(e) == {"source", "stage", "counts", "t", "seq"} for e in job["events"])
+    assert [e["seq"] for e in job["events"]] == list(range(len(job["events"])))
 
     scan = client.get(f"/api/scans/{job['scan_id']}").json()
     assert scan["saved"] is True and scan["hints"] == job["hints"]
@@ -536,7 +564,9 @@ def test_demo_diff_default_and_explicit(serve):
     newer, older = [s["scan_id"] for s in client.get("/api/state").json()["scans"]]
     diff = client.get("/api/diff").json()
     assert (diff["from"], diff["to"]) == (older, newer)
-    assert set(diff) == {"from", "to", "score", "new", "resolved", "severity_changed", "unchanged"}
+    assert set(diff) == {"from", "to", "score", "new", "resolved", "severity_changed", "unchanged",
+                         "not_compared"}
+    assert diff["not_compared"] == {}  # both seeded scans ran every source
     assert diff["score"]["change"] == round(diff["score"]["to"] - diff["score"]["from"], 1)
     back = client.get(f"/api/diff?from={newer}&to={older}").json()
     assert (back["from"], back["to"]) == (newer, older)
@@ -598,7 +628,8 @@ def test_real_scan_wires_the_collectors_and_saves(serve, real):
     assert scan["saved"] is True and scan["profile"]["findings"][0]["asset"] == "device:test"
     summary = client.get("/api/state").json()["scans"]
     assert summary == [{"scan_id": job["scan_id"], "created_at": scan["profile"]["created_at"], "saved": True,
-                        "score": scan["profile"]["score"]["overall"]}]
+                        "score": scan["profile"]["score"]["overall"],
+                        "sources": {"macos": "ok", "chrome": "ok"}}]
 
     default = client.wait(client.post("/api/scans", {}).json()["job"]["id"])
     assert real.built[-1].sources == list(cli.ALL_SOURCES)
@@ -608,7 +639,8 @@ def test_real_scan_wires_the_collectors_and_saves(serve, real):
 
 def test_unsaved_scans_stay_in_memory_and_never_reach_the_store(serve, real):
     client = serve(real.service)
-    job = client.wait(client.post("/api/scans", {"sources": ["macos"], "save": False}).json()["job"]["id"])
+    job = client.wait(client.post("/api/scans", {"sources": ["macos"], "save": False})
+                      .json()["job"]["id"])
     assert job["state"] == "done" and job["saved"] is False
     assert "Not saved" in job["message"]
     assert real.profiles.list() == [] and not (real.home / "profiles.db").exists()
@@ -745,8 +777,16 @@ def test_failed_consent_ends_in_error_without_the_exception_text(serve, real):
     real.google_flow.error = google.OAuthError("consent was not granted: secret-detail /Users/someone")
     job = client.wait(client.post("/api/accounts", {"email": "alice@example.com"}).json()["job"]["id"])
     assert job["state"] == "error" and job["finished_at"] is not None
-    assert job["message"].startswith("The sign-in didn't finish (OAuthError).")
+    assert job["message"] == ("The sign-in ended with an error this app doesn't recognise, so nothing was "
+                              "stored. Try again.")
     assert "secret-detail" not in json.dumps(job) and "/Users" not in json.dumps(job)
+    for text in ("code exchange failed: HTTP 400 <img src=x>secret-detail", "secret-detail /Users/someone",
+                 "signed in as a different account than requested (secret-detail /Users/x); the grant was "
+                 "revoked"):
+        real.google_flow.error = google.OAuthError(text)
+        job = client.wait(client.post("/api/accounts", {"email": "alice@example.com"}).json()["job"]["id"])
+        assert job["state"] == "error" and "secret-detail" not in json.dumps(job), text
+        assert "<img" not in job["message"] and "/Users" not in job["message"], text
     assert real.accounts.list() == []
 
     real.microsoft_flow.error = ValueError("secret-detail")
@@ -754,6 +794,148 @@ def test_failed_consent_ends_in_error_without_the_exception_text(serve, real):
                       .json()["job"]["id"])
     assert job["state"] == "error"
     assert job["message"] == "Connecting the account failed unexpectedly (ValueError)."
+    assert real.accounts.list() == []
+
+
+def loopback(token_reply=None, *, answer="code", timeout=10.0, provider="google"):
+    """The provider's real run_loopback_flow (its listener on 127.0.0.1 and all of its checks) with a
+    fake browser and a fake token endpoint: no network, no browser, no Keychain.
+
+    answer: "code" (consent given), "forged" (a code with the wrong state), "nothing" (the tab was
+    closed), or the `error` value the redirect carries.
+    """
+    seen = {}
+
+    def browser(url):
+        q = query(url)
+        seen.update(q)
+        if answer == "nothing":
+            return
+        params = {"state": "forged-state" if answer == "forged" else q["state"]}
+        params.update({"code": "code-1"} if answer in ("code", "forged") else {"error": answer})
+        urllib.request.urlopen(f"{q['redirect_uri']}/?{urllib.parse.urlencode(params)}", timeout=5).read()
+
+    def token(method, url, form, headers):
+        return token_reply(seen["nonce"]) if callable(token_reply) else token_reply
+
+    http = (FakeHttp().route(google.TOKEN_URL, token).route(microsoft.AUTHORITY, token)
+            .route(google.REVOKE_URL, json_response(200, {})))
+    module = google if provider == "google" else microsoft
+
+    def flow(client, **kwargs):
+        return module.run_loopback_flow(client, open_browser=browser, http=http, timeout=timeout, **kwargs)
+
+    flow.http = http
+    return flow
+
+
+def google_tokens(email="alice@example.com", refresh=True):
+    def reply(nonce):
+        body = {"access_token": "access-secret", "expires_in": 3599,
+                "scope": f"openid email {google.GMAIL_READONLY}",
+                "id_token": make_id_token(nonce=nonce, email=email, aud=GOOGLE_CLIENT.client_id)}
+        if refresh:
+            body["refresh_token"] = "refresh-secret"
+        return json_response(200, body)
+    return reply
+
+
+# An error_description can echo input, so it must never be shown (auth/oauth.py error_code).
+DESCRIPTION = "secret-detail /Users/someone"
+SIGN_IN_FAILURES = {
+    "unknown client": (
+        {"token_reply": json_response(401, {"error": "invalid_client", "error_description": DESCRIPTION})},
+        ["Google refused this app's OAuth client while finishing the sign-in (HTTP 401 invalid_client)",
+         "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET", "start exposure-graph ui again"]),
+    "secret refused": (
+        {"token_reply": json_response(400, {"error": "invalid_request", "error_description": DESCRIPTION})},
+        ["(HTTP 400 invalid_request)", "GOOGLE_CLIENT_SECRET"]),
+    "stale code": (
+        {"token_reply": json_response(400, {"error": "invalid_grant"})},
+        ["Google refused the sign-in code (HTTP 400 invalid_grant)"]),
+    "token endpoint down": (
+        {"token_reply": json_response(503, {"error": DESCRIPTION})},
+        ["Google couldn't finish the sign-in (HTTP 503)"]),
+    "declined": ({"answer": "access_denied"}, ["The sign-in was declined in the browser (access_denied)"]),
+    "refused at consent": ({"answer": "admin_policy_enforced"},
+                           ["Google refused the sign-in (admin_policy_enforced)"]),
+    "hostile redirect": ({"answer": "<b>" + DESCRIPTION}, ["an error this app doesn't recognise"]),
+    "tab closed": ({"answer": "nothing", "timeout": 0.3},
+                   ["no answer came back from the browser within 5 minutes", "Access blocked"]),
+    "forged state": ({"answer": "forged"}, ["(state mismatch)"]),
+    "no refresh token": ({"token_reply": google_tokens(refresh=False)},
+                         ["Google didn't return a refresh token", "https://myaccount.google.com/permissions"]),
+    "another account": ({"token_reply": google_tokens("a.lice@example.com")},
+                        ["You signed in as a.lice@example.com, not alice@example.com, so that sign-in was "
+                         "revoked", "Gmail ignores dots"]),
+}
+
+
+@pytest.mark.parametrize("case", list(SIGN_IN_FAILURES))
+def test_sign_in_failures_say_what_went_wrong_and_nothing_unsafe(serve, real, case):
+    """Each way a first Google sign-in fails gets its own sentence, naming only an OAuth error code from a
+    fixed list, the HTTP status and the address the person signed in with, as the CLI shows them."""
+    kwargs, expected = SIGN_IN_FAILURES[case]
+    real.service._google_flow = flow = loopback(**kwargs)
+    client = serve(real.service)
+    reply = client.post("/api/accounts", {"email": "alice@example.com"})
+    job = client.wait(reply.json()["job"]["id"], timeout=20)
+    assert job["state"] == "error", job["message"]
+    for text in expected:
+        assert text in job["message"], (case, job["message"])
+    dumped = json.dumps(job)
+    for leak in ("secret-detail", "/Users", "<b>", "code-1", "forged-state", *SECRETS):
+        assert leak not in dumped, (case, leak)
+    assert real.accounts.list() == []
+    revoked = [form for _, _, form, _ in flow.http.calls_to(google.REVOKE_URL)]
+    assert revoked == ([{"token": "refresh-secret"}] if case == "another account" else [])
+
+
+def test_grant_as_another_account_names_it_and_keeps_the_account(serve, real):
+    gmail_only = list(google.scopes_for(["gmail"]))
+    real.accounts.add(Account("google", "alice@example.com", USER_SUB, gmail_only, 1.0), "refresh-old")
+    real.service._google_flow = loopback(google_tokens("bob@example.com"))
+    client = serve(real.service)
+    job = client.wait(client.post("/api/accounts/grant", {"email": "alice@example.com", "grant": "drive"})
+                      .json()["job"]["id"], timeout=20)
+    assert job["state"] == "error"
+    assert job["message"].startswith("You signed in as bob@example.com, not alice@example.com, so that "
+                                     "sign-in was revoked and nothing was stored.")
+    (account,) = real.accounts.list()
+    assert real.accounts.refresh_token(account) == "refresh-old"
+
+
+def test_grant_as_a_new_account_with_the_same_address_says_so(serve, real):
+    gmail_only = list(google.scopes_for(["gmail"]))
+    real.accounts.add(Account("google", "alice@example.com", "sub-of-a-deleted-account", gmail_only, 1.0),
+                      "refresh-old")
+    real.service._google_flow = loopback(google_tokens("alice@example.com"))
+    client = serve(real.service)
+    job = client.wait(client.post("/api/accounts/grant", {"email": "alice@example.com", "grant": "drive"})
+                      .json()["job"]["id"], timeout=20)
+    assert job["state"] == "error"
+    assert job["message"].startswith("You signed in as alice@example.com, but not as the account connected "
+                                     "before (its account id differs), so that sign-in was revoked")
+
+
+def test_microsoft_sign_in_as_another_account_says_where_to_remove_its_access(serve, real):
+    def ms_tokens(nonce):
+        claims = {"iss": f"{microsoft.AUTHORITY}/{microsoft.CONSUMER_TENANT_ID}/v2.0",
+                  "tid": microsoft.CONSUMER_TENANT_ID, "aud": "mid", "sub": "ms-sub-1", "nonce": nonce,
+                  "email": None, "email_verified": None, "preferred_username": "Dave@Example.com"}
+        return json_response(200, {"access_token": "access-secret", "expires_in": 3600,
+                                   "refresh_token": "refresh-secret",
+                                   "scope": "Files.Read openid profile email",
+                                   "id_token": make_id_token(**claims)})
+
+    real.service._microsoft_flow = loopback(ms_tokens, provider="microsoft")
+    client = serve(real.service)
+    job = client.wait(client.post("/api/accounts", {"provider": "microsoft", "email": "carol@example.com"})
+                      .json()["job"]["id"], timeout=20)
+    assert job["state"] == "error"
+    assert job["message"].startswith("You signed in as dave@example.com, not carol@example.com, so nothing "
+                                     "was stored.")
+    assert microsoft.REVOKE_HELP_URL["personal"] in job["message"]
     assert real.accounts.list() == []
 
 
@@ -769,7 +951,17 @@ def test_account_requests_are_checked_before_any_flow_starts(serve, real):
     assert reply.status == 400 and reply.error.startswith("MICROSOFT_CLIENT_ID is not set.")
     assert client.get("/api/state").json()["clients"] == {"google": False, "microsoft": False}
 
+    # The id without its secret: Google refuses the code exchange, so no consent is started for it.
     real.google_client = google.ClientConfig("cid.apps.example")
+    real.accounts.add(Account("google", "alice@example.com", "sub-alice", ["openid"], 1.0), "refresh-secret")
+    reply = client.post("/api/accounts", {"provider": "google", "email": "alice@example.com"})
+    assert reply.status == 400 and reply.error.startswith("GOOGLE_CLIENT_SECRET is not set.")
+    reply = client.post("/api/accounts/grant", {"email": "alice@example.com", "grant": "drive"})
+    assert reply.status == 400 and reply.error.startswith("GOOGLE_CLIENT_SECRET is not set.")
+    assert client.get("/api/state").json()["clients"]["google"] is False
+    real.accounts.remove(real.accounts.get("alice@example.com"))
+
+    real.google_client = GOOGLE_CLIENT
     for body in (
         {"provider": "yahoo", "email": "alice@example.com"},
         {"provider": ["google"], "email": "a@example.com"},
@@ -852,15 +1044,22 @@ def test_real_state_lists_accounts_and_reads_client_ids_from_the_environment(ser
     service = RealService(accounts=accounts, profiles=ProfileStore(backend, home=tmp_path),
                           device_id=lambda: "device:test")
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "cid.apps.example")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "desktop-client-secret")
     monkeypatch.delenv("MICROSOFT_CLIENT_ID", raising=False)
     client = serve(service)
     state = client.get("/api/state")
     data = state.json()
     assert data["mode"] == "real" and data["clients"] == {"google": True, "microsoft": False}
+    _no_secrets(state)
     assert data["accounts"] == [{"provider": "google", "email": "alice@example.com", "grants": ["gmail"],
                                  "added_at": 5.0}]
     assert data["scans"] == [] and data["job"] is None
     assert b'"rt"' not in state.body and b"scopes" not in state.body
+
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET")  # the id alone can't finish a Google sign-in
+    assert client.get("/api/state").json()["clients"] == {"google": False, "microsoft": False}
+    reply = client.post("/api/accounts", {"email": "bob@example.com"})
+    assert reply.status == 400 and reply.error.startswith("GOOGLE_CLIENT_SECRET is not set.")
 
 
 # --- real mode: history ---------------------------------------------------------------
@@ -872,19 +1071,168 @@ def test_real_diff_and_delete_all(serve, real):
     first = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
     reply = client.get("/api/diff")
     assert reply.status == 400 and reply.error == "Comparing needs two scans. Run another scan first."
-    real.boom = {"macos"}  # the rescan finds nothing: the finding is resolved
+    real.clean = {"macos"}  # the rescan runs and finds nothing: the finding is resolved
     second = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
     diff = client.get("/api/diff").json()
     assert (diff["from"], diff["to"]) == (first["scan_id"], second["scan_id"])
-    assert len(diff["resolved"]) == 1 and diff["new"] == []
+    assert len(diff["resolved"]) == 1 and diff["new"] == [] and diff["not_compared"] == {}
     assert client.get(f"/api/diff?from={second['scan_id']}&to={first['scan_id']}").json()["new"] != []
     assert client.get(f"/api/diff?from={first['scan_id']}&to=missing-scan").status == 404
+    real.boom = {"macos"}  # a rescan that fails says nothing about the finding
+    third = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
+    diff = client.get(f"/api/diff?from={first['scan_id']}&to={third['scan_id']}").json()
+    assert diff["resolved"] == diff["new"] == [] and diff["unchanged"] == 0
+    assert diff["not_compared"] == {"macos": {"from": "ok", "to": "error"}}
 
     assert "store-key" in real.backend.data
     assert client.delete("/api/scans").json() == {"deleted": "all"}
     assert real.profiles.list() == [] and "store-key" not in real.backend.data
     assert client.get("/api/state").json()["scans"] == []
     assert client.delete(f"/api/scans/{first['scan_id']}").status == 404
+
+
+def test_a_long_scan_keeps_numbering_its_events_after_the_oldest_are_dropped(serve, real):
+    """Past MAX_EVENTS the list stops growing, so the page needs each event's seq to see the new ones."""
+    total = service_mod.MAX_EVENTS + 50
+
+    class Chatty:
+        name = "macos"
+
+        def collect(self, ctx):
+            for i in range(total - 2):  # with run_collectors' "starting" and "done"
+                ctx.report("macos", "checking", items=i)
+            return CollectorResult("macos")
+
+    real.service._collector_factory = lambda *args: [Chatty()]
+    client = serve(real.service)
+    job = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
+    events = job["events"]
+    assert len(events) == service_mod.MAX_EVENTS
+    assert [e["seq"] for e in events] == list(range(total - service_mod.MAX_EVENTS, total))
+    assert (events[-1]["source"], events[-1]["stage"], events[-1]["seq"]) == ("macos", "done", total - 1)
+    assert events[-2]["counts"] == {"items": total - 3}
+
+
+def test_the_full_disk_access_hint_says_to_restart_the_terminal_and_this_server(serve, real):
+    class NoFullDiskAccess:
+        name = "macos"
+
+        def collect(self, ctx):
+            return CollectorResult("macos", SourceStatus.PARTIAL, stats={"needs_full_disk_access": 1})
+
+    real.service._collector_factory = lambda *args: [NoFullDiskAccess()]
+    client = serve(real.service)
+    job = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
+    assert job["hints"] == [service_mod.UI_FULL_DISK_ACCESS_HINT] != [cli.FULL_DISK_ACCESS_HINT]
+    assert client.get(f"/api/scans/{job['scan_id']}").json()["hints"] == job["hints"]
+    for words in ("Full Disk Access", "Quit & Reopen", "start exposure-graph ui again", "the new link",
+                  "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET"):
+        assert words in job["hints"][0], words
+
+
+class Skipped:
+    """A source that couldn't run, as cli.build_collectors reports one (no account, no OAuth client)."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def collect(self, ctx):
+        return CollectorResult(self.name, SourceStatus.SKIPPED, notes=["GOOGLE_CLIENT_ID is not set."])
+
+
+def demo_with_skips(skipped: set):
+    """A DemoService whose scans skip the sources in `skipped` (changed between scans by the test)."""
+    from exposure_graph import demo
+
+    def factory(sources, now):
+        ran = [s for s in sources if s not in skipped]
+        return demo.demo_collectors(now=now, after_fixes=True, sources=ran) + [Skipped(s) for s in skipped]
+
+    return DemoService(delay=0, seed=False, collector_factory=factory)
+
+
+def first_seen(client, scan_id) -> dict:
+    profile = client.get(f"/api/scans/{scan_id}").json()["profile"]
+    return {f["id"]: f["first_seen"] for f in profile["findings"]}
+
+
+def test_a_scan_of_fewer_sources_compares_and_dates_only_what_it_checked(serve):
+    """A source left out of a scan says nothing about its findings: they aren't "resolved" in the diff,
+    and the next full scan keeps their first_seen from the last scan that did check them."""
+    client = serve(DemoService(delay=0, seed=False))
+    full = client.wait(client.post("/api/scans", {}).json()["job"]["id"])
+    mac = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
+    before = first_seen(client, full["scan_id"])
+    assert len(set(before.values())) == 1  # all first seen in the first scan
+
+    diff = client.get("/api/diff").json()  # the latest two: the full scan, then macOS alone
+    assert (diff["from"], diff["to"]) == (full["scan_id"], mac["scan_id"])
+    assert diff["new"] == diff["resolved"] == diff["severity_changed"] == []
+    assert diff["unchanged"] == len(first_seen(client, mac["scan_id"])) > 0
+    left_out = {"chrome": "ok", "icloud": "ok", "gmail": "ok", "gdrive": "ok", "onedrive": "partial"}
+    assert diff["not_compared"] == {s: {"from": status, "to": "absent"} for s, status in left_out.items()}
+    assert list(diff["not_compared"]) == list(left_out)  # in the standard order
+    scans = {s["scan_id"]: s["sources"] for s in client.get("/api/state").json()["scans"]}
+    assert scans[mac["scan_id"]] == {"macos": "partial"} and len(scans[full["scan_id"]]) == 6
+
+    again = client.wait(client.post("/api/scans", {}).json()["job"]["id"])
+    assert first_seen(client, again["scan_id"]) == before
+    unsaved = client.wait(client.post("/api/scans", {"save": False}).json()["job"]["id"])
+    assert first_seen(client, unsaved["scan_id"]) == before  # unsaved scans read the history too
+    back = client.get(f"/api/diff?from={mac['scan_id']}&to={again['scan_id']}").json()
+    assert back["new"] == back["resolved"] == [] and set(back["not_compared"]) == {
+        "chrome", "icloud", "gmail", "gdrive", "onedrive"}
+
+
+def test_a_source_skipped_in_a_later_scan_is_not_compared_and_keeps_its_history(serve):
+    skipped: set = set()
+    client = serve(demo_with_skips(skipped))
+    full = client.wait(client.post("/api/scans", {}).json()["job"]["id"])
+    before = first_seen(client, full["scan_id"])
+    findings = client.get(f"/api/scans/{full['scan_id']}").json()["profile"]["findings"]
+    assert any(f["source"] == "gmail" for f in findings)
+
+    skipped.add("gmail")  # say, a shell without GOOGLE_CLIENT_ID
+    no_gmail = client.wait(client.post("/api/scans", {}).json()["job"]["id"])
+    diff = client.get("/api/diff").json()
+    assert diff["to"] == no_gmail["scan_id"] and diff["resolved"] == diff["new"] == []
+    assert diff["not_compared"] == {"gmail": {"from": "ok", "to": "skipped"}}
+
+    skipped.clear()
+    back = client.wait(client.post("/api/scans", {}).json()["job"]["id"])
+    assert first_seen(client, back["scan_id"]) == before
+    assert client.get("/api/diff").json()["not_compared"] == {"gmail": {"from": "skipped", "to": "ok"}}
+
+
+def test_history_reads_skip_an_unreadable_older_scan_but_not_the_newest(serve, real):
+    client = serve(real.service)
+
+    def run(sources):
+        return client.wait(client.post("/api/scans", {"sources": sources}).json()["job"]["id"])
+
+    first, _, third = run(["macos", "chrome"]), run(["chrome"]), run(["chrome"])
+    real.profiles.load = broken = _broken_load(real.profiles.load, {first["scan_id"]})
+    job = run(["macos"])
+    assert job["state"] == "done"  # the older scan only adds history; without it macOS looks new
+    # The newest is read for the profile; the second ran no macOS, as its listed statuses say: not read.
+    assert broken.calls == [third["scan_id"], first["scan_id"]]
+
+    real.profiles.load = _broken_load(broken.real, {job["scan_id"]})
+    job = run(["macos"])
+    assert job["state"] == "error" and job["message"].startswith("The encrypted scan store can't be used")
+    reply = client.post("/api/scans", {"sources": ["macos"], "save": False})
+    assert client.wait(reply.json()["job"]["id"])["state"] == "done"  # nothing to save, so no store needed
+
+
+def _broken_load(load, broken_ids):
+    def fake(scan_id):
+        fake.calls.append(scan_id)
+        if scan_id in broken_ids:
+            raise StoreError("damaged")
+        return load(scan_id)
+
+    fake.calls, fake.real = [], load
+    return fake
 
 
 # --- System Settings links -------------------------------------------------------------

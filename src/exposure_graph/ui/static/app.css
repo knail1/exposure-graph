@@ -288,6 +288,18 @@ a.ext-link {
   padding-left: 20px;
 }
 
+/* A scan that finished in the background while an older one was on screen (app.js renderNewScanNotice). */
+.new-scan-notice {
+  max-width: 1400px;
+  margin: 12px auto 0;
+  width: calc(100% - 40px);
+  padding: 8px 14px;
+  border: 1px solid #e3b341;
+  border-radius: 6px;
+  background: #fff8e1;
+  overflow-wrap: anywhere;
+}
+
 .noscript {
   max-width: 1400px;
   margin: 12px auto;
@@ -559,6 +571,7 @@ ul.plain {
 
 ul.plain > li {
   margin: 4px 0;
+  overflow-wrap: anywhere;
 }
 
 ul.notes {
@@ -761,6 +774,7 @@ meter {
 
 .summary {
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 ol.fixes {
@@ -777,6 +791,10 @@ li.fix:last-child {
   border-bottom: 0;
 }
 
+li.fix > p {
+  overflow-wrap: anywhere;
+}
+
 .fix-head {
   display: flex;
   flex-wrap: wrap;
@@ -786,6 +804,7 @@ li.fix:last-child {
 
 .fix-action {
   font-size: 1rem;
+  overflow-wrap: anywhere;
 }
 
 /* ---- findings ---- */
@@ -819,6 +838,7 @@ details.finding > summary .src {
 
 details.finding > summary .title {
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .finding-body {
@@ -851,6 +871,11 @@ li.path:last-child {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 10px;
+}
+
+.path-head > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .risk {

@@ -75,12 +75,19 @@
   const TOKEN_RE = /^[\x21-\x7e]{1,512}$/;
   // The only System Settings links the server will open (same pattern as the server's check).
   const SETTINGS_URL_RE = /^x-apple\.systempreferences:[A-Za-z0-9._-]+(\?[A-Za-z0-9._=&-]*)?$/;
-  const MAX_ALL_NODES = 400; // above this, "show all nodes" is refused and the attack surface stays
+  // The most nodes the graph draws at once: above this "Show all nodes" is refused, and an attack
+  // surface bigger than this is cut down to it. graph.js lays out big graphs with Barnes-Hut.
+  const MAX_ALL_NODES = 3000;
   const DEFAULT_WEIGHT = 0.2; // graph weight of a node that isn't a key asset
   const POLL_MS = 500;
   const MAX_EDGE_ROWS = 100; // per list in the graph side panel
   const MAX_MESSAGES = 20000;
   const MAX_BANNER_LINES = 6;
+  const MAX_LOG_ITEMS = 2000; // job log lines kept on screen; the oldest go first
+  const RAN = ["ok", "partial"]; // source statuses of a source that ran
+  const DOWNLOAD_WARNING = "This saves an unencrypted copy of the scan (file names, email addresses, attack "
+    + "paths) to your downloads folder. Delete all scans won't remove it. Download?";
+  const DOWNLOADS_STAY = "Downloaded JSON files aren't removed; delete them yourself.";
 
   // ---- state ------------------------------------------------------------------
 
@@ -99,15 +106,18 @@
     graph: {view: null, showAll: false, extras: new Set(), focus: null, selected: null, notice: ""},
     findings: {source: "", severity: "", q: "", open: new Set(), focus: null},
     history: {selected: new Set(), diff: null, scrollToDiff: false},
+    diffSeq: 0, // bumped by each comparison asked for, and when the comparison is cleared
     scanForm: null, // {sources: Set, offline, maxMessages (text), save}
     accountForm: {provider: "google", email: "", grants: new Set(["gmail"])},
     accountNotice: "",
+    busy: null, // what a synchronous change (removing an account) is doing, while it runs
+    newScan: null, // a scan that finished in the background while another was on screen
     focusView: false,
   };
   let cleanups = []; // run before the next render (stop timers, destroy the graph view)
   let renderedRoute = null; // the view on screen
   const jobPanels = []; // job panels on screen, updated in place while a job runs
-  const banner = []; // error banner lines: {text, count}
+  const banner = []; // error banner lines: {text, count, tag}
   let idCounter = 0;
 
   // ---- small helpers ----------------------------------------------------------
@@ -366,16 +376,25 @@
 
   // ---- errors -----------------------------------------------------------------
 
-  function showError(text) {
+  // tag: what the error is about (such as "job:scan"), so it can go once that works again.
+  function showError(text, tag) {
     const msg = str(text) || "Something went wrong.";
+    const t = isStr(tag) ? tag : null;
     const last = banner[banner.length - 1];
-    if (last && last.text === msg) last.count += 1;
-    else banner.push({text: msg, count: 1});
+    if (last && last.text === msg && last.tag === t) last.count += 1;
+    else banner.push({text: msg, count: 1, tag: t});
     while (banner.length > MAX_BANNER_LINES) banner.shift();
     drawBanner();
   }
   function clearErrors() {
     banner.length = 0;
+    drawBanner();
+  }
+  // Drop the lines about something that has since worked (a scan or account job that succeeded).
+  function clearErrorTag(tag) {
+    const kept = banner.filter((m) => m.tag !== tag);
+    if (kept.length === banner.length) return;
+    banner.splice(0, banner.length, ...kept);
     drawBanner();
   }
   function drawBanner() {
@@ -422,7 +441,9 @@
   }
 
   // The one way this page calls the server: JSON in and out, token header, errors to the banner.
-  async function api(method, path, body) {
+  // opts.tag: the banner tag for its errors (see showError).
+  async function api(method, path, body, opts) {
+    const tag = isObj(opts) && isStr(opts.tag) ? opts.tag : null;
     if (!state.token) {
       needAuth();
       throw new ApiError(401, AUTH_MESSAGE);
@@ -438,7 +459,7 @@
       res = await fetch(path, init);
     } catch (err) {
       const msg = `${method} ${path}: the exposure-graph server didn't answer. Is it still running?`;
-      showError(msg);
+      showError(msg, tag);
       throw new ApiError(0, msg);
     }
     let data = null;
@@ -455,15 +476,32 @@
     }
     if (!res.ok) {
       const detail = isObj(data) && isStr(data.error) && data.error ? data.error : `HTTP ${res.status}`;
-      showError(`${method} ${path} failed: ${detail}`);
+      showError(`${method} ${path} failed: ${detail}`, tag);
       throw new ApiError(res.status, detail);
     }
     if (!isObj(data)) {
       const msg = `${method} ${path}: the server's answer wasn't the JSON this page expects.`;
-      showError(msg);
+      showError(msg, tag);
       throw new ApiError(res.status, msg);
     }
     return data;
+  }
+
+  // A request that changes something. A 409 means a job (perhaps started in another tab) or another
+  // change is in the way: catch up with the server, so this page shows the job and waits for it.
+  async function change(method, path, body, tag) {
+    try {
+      return await api(method, path, body, {tag});
+    } catch (err) {
+      if (err && err.status === 409) await catchUp(true);
+      throw err;
+    }
+  }
+
+  // Start a scan or account job and follow it.
+  async function startJob(path, body, tag) {
+    const data = await change("POST", path, body, tag);
+    adoptJob(data.job);
   }
 
   function needAuth() {
@@ -581,16 +619,37 @@
     };
   }
 
-  async function refreshState() {
+  // quiet: leave the view alone when nothing it shows has changed (for catching up on focus, so a
+  // form being filled in isn't redrawn under the reader).
+  async function refreshState(quiet) {
     const data = await api("GET", "/api/state");
     const first = state.app === null;
+    const before = first ? null : stateKey(state.app);
     state.app = normalizeState(data);
+    const changed = first || before !== stateKey(state.app);
     // On first load the newest scan is fetched next: say so instead of "No scan loaded".
     if (first && !state.viewed && state.app.scans.length) state.loadingScan = true;
     renderHeader();
-    if (first || ["history", "scan", "accounts"].includes(currentRoute())) render();
+    if ((changed || quiet !== true) && (first || ["history", "scan", "accounts"].includes(currentRoute()))) {
+      render();
+    }
     syncJob(state.app.job);
     await reconcileViewed();
+  }
+  // What the views show of the server's state (the running job's events are followed by polling).
+  function stateKey(app) {
+    const job = app.job ? [str(app.job.id), str(app.job.state)] : null;
+    return JSON.stringify([app.mode, app.clients, app.accounts, app.scans, job]);
+  }
+
+  // Back in this tab (or after a 409): another tab may have started a job or changed the scans.
+  let lastCatchUp = 0;
+  async function catchUp(now) {
+    if (!state.token || state.authFailed || !state.app) return;
+    const t = Date.now();
+    if (now !== true && t - lastCatchUp < 1000) return;
+    lastCatchUp = t;
+    await refreshState(true);
   }
 
   // Keep showing a scan that still exists; otherwise show the newest one, or none.
@@ -700,18 +759,60 @@
   }
 
   async function onJobFinished(job) {
+    const tag = `job:${str(job.kind)}`;
     if (job.state === "error") {
-      const what = job.kind === "account" ? "The account change" : "The scan";
-      showError(`${what} failed: ${str(job.message) || "no details given."}`);
+      const what = job.kind === "account" ? "The account connection" : "The scan";
+      showError(`${what} failed: ${str(job.message) || "no details given."}`, tag);
+    } else if (job.state === "done") {
+      clearErrorTag(tag); // a retry worked: earlier failures of this kind are out of date
     }
+    // Was the reader looking at the newest scan, or at none, before this one arrived?
+    const viewedId = state.viewed ? str(state.viewed.profile.scan_id) : null;
+    const newest = () => state.app.scans.find((s) => s.scan_id !== job.scan_id);
+    const wasNewest = !viewedId || (state.app && newest() && newest().scan_id === viewedId);
     await refreshState();
     if (job.kind === "scan" && job.state === "done" && isStr(job.scan_id) && job.scan_id) {
-      await loadScan(job.scan_id);
-      // Show the new scan (and its setup hints) if the user is still watching the scan run.
-      // The Scan tab keeps the run's event log as "Last scan".
-      const viewing = state.viewed && str(state.viewed.profile.scan_id) === job.scan_id;
-      if (viewing && currentRoute() === "scan") go("overview", true);
+      const onScanTab = currentRoute() === "scan";
+      if (onScanTab || wasNewest) {
+        await loadScan(job.scan_id);
+        // Show the new scan (and its setup hints) if the user is still watching the scan run.
+        // The Scan tab keeps the run's event log as "Last scan".
+        const viewing = state.viewed && str(state.viewed.profile.scan_id) === job.scan_id;
+        if (viewing && onScanTab) go("overview", true);
+      } else {
+        // An older scan is on screen, chosen on purpose: offer the new one instead of replacing it.
+        state.newScan = job.scan_id;
+        renderNewScanNotice();
+      }
     }
+  }
+
+  // The "a new scan finished" notice under the header, while the scan it names exists and isn't viewed.
+  function renderNewScanNotice() {
+    const el = $("new-scan-notice");
+    if (!el) return;
+    const id = state.newScan;
+    const scan = id && state.app ? state.app.scans.find((s) => s.scan_id === id) : null;
+    if (!scan || (state.viewed && str(state.viewed.profile.scan_id) === id)) {
+      state.newScan = null;
+      el.replaceChildren();
+      el.hidden = true;
+      return;
+    }
+    const dismiss = () => {
+      state.newScan = null;
+      renderNewScanNotice();
+    };
+    fill(el,
+      h("span", null, "A scan finished in the background: ", timeEl(scan.created_at), " ", codeEl(scan.scan_id),
+        ". The scan on screen stays until you switch. "),
+      button("View the new scan", async () => {
+        dismiss();
+        await loadScan(id);
+        go("overview", true);
+      }, {class: "btn-small primary"}), " ",
+      button("Dismiss", dismiss, {class: "btn-small"}));
+    el.hidden = false;
   }
 
   function ensurePolling(jobId) {
@@ -755,7 +856,7 @@
   // A panel showing the latest job of one kind; it updates in place on every poll.
   function makeJobPanel(kind) {
     const titleId = uid("job");
-    const panel = {kind, jobId: null, count: 0, stick: true};
+    const panel = {kind, jobId: null, lastSeq: -1, stick: true};
     panel.title = h("h2", {id: titleId}, kind === "scan" ? "Scan progress" : "Account connection");
     panel.status = h("div", {class: "job-status"});
     panel.result = h("div", {class: "job-result"});
@@ -788,7 +889,7 @@
     if (!job) return;
     const running = job.state === "running";
     if (panel.kind === "scan") panel.title.textContent = running ? "Scan running" : "Last scan";
-    else panel.title.textContent = running ? "Account connection in progress" : "Last account change";
+    else panel.title.textContent = running ? "Account connection in progress" : "Last account connection";
 
     const started = toNum(job.started_at);
     const finished = toNum(job.finished_at);
@@ -833,20 +934,32 @@
     if (hints.length) result.push(h("h3", null, "Setup hints"), h("ul", null, hints.map((t) => h("li", null, t))));
     fill(panel.result, result);
 
-    // The log only grows, so append the new events (a screen reader then reads just those).
-    if (panel.jobId !== job.id) {
+    // The log only grows, so append the new events (a screen reader then reads just those). The
+    // server keeps a job's newest events only, so its list stops growing on a long scan: each event's
+    // seq (its number among all the job's events) tells which are new.
+    const events = arr(job.events).filter(isObj);
+    const seqOf = (e, i) => (Number.isInteger(e.seq) && e.seq >= 0 ? e.seq : i);
+    const lastSeq = events.length ? seqOf(events[events.length - 1], events.length - 1) : -1;
+    if (panel.jobId !== job.id || lastSeq < panel.lastSeq) {
       panel.jobId = job.id;
-      panel.count = 0;
-      panel.log.replaceChildren();
-    }
-    const events = arr(job.events);
-    if (events.length < panel.count) {
-      panel.count = 0;
+      panel.lastSeq = -1;
       panel.log.replaceChildren();
     }
     if (events.length && panel.empty.parentNode) panel.empty.remove();
-    for (let i = panel.count; i < events.length; i++) panel.log.append(logItem(events[i], job));
-    panel.count = events.length;
+    let added = 0;
+    events.forEach((e, i) => {
+      const seq = seqOf(e, i);
+      if (seq <= panel.lastSeq) return;
+      if (seq > panel.lastSeq + 1) {
+        const missed = seq - panel.lastSeq - 1;
+        panel.log.append(h("li", {class: "muted"},
+          `${missed} earlier event${missed === 1 ? "" : "s"} not shown (the server keeps the newest only).`));
+      }
+      panel.log.append(logItem(e, job));
+      panel.lastSeq = seq;
+      added++;
+    });
+    if (added) while (panel.log.childElementCount > MAX_LOG_ITEMS) panel.log.firstElementChild.remove();
     if (!events.length && !panel.empty.parentNode) panel.log.append(panel.empty);
     // Only once the panel is on the page: reading scrollHeight while render() has emptied the
     // view forces a layout of the short page, which throws away the reader's scroll position.
@@ -874,6 +987,9 @@
     const el = $("job-indicator");
     if (jobRunning()) {
       el.textContent = state.job.kind === "account" ? "Waiting for account consent\u2026" : "Scan running\u2026";
+      el.hidden = false;
+    } else if (state.busy) {
+      el.textContent = state.busy;
       el.hidden = false;
     } else {
       el.textContent = "";
@@ -917,11 +1033,16 @@
     }
     $("download-json").disabled = !v;
     renderJobIndicator();
+    renderNewScanNotice();
   }
 
   function downloadProfile() {
     const v = state.viewed;
     if (!v) return;
+    // The store is encrypted; the download isn't, and stays in the downloads folder (readable by
+    // other apps and backups) after "Delete all scans". Synthetic demo data needs no warning.
+    const demo = !!state.app && state.app.mode === "demo";
+    if (!demo && !window.confirm(DOWNLOAD_WARNING)) return;
     const text = `${JSON.stringify(v.profile, null, 2)}\n`;
     const url = URL.createObjectURL(new Blob([text], {type: "application/json"}));
     const a = document.createElement("a");
@@ -1327,7 +1448,8 @@
 
   // ---- view: graph ------------------------------------------------------------------------
 
-  // Nodes on attack paths and key assets, plus their direct neighbours.
+  // Nodes on attack paths and key assets, plus their direct neighbours: in that order, which is
+  // also the order they're kept in when the surface is cut down to MAX_ALL_NODES.
   function attackSurface(idx) {
     const core = new Set();
     for (const p of idx.paths) {
@@ -1337,6 +1459,10 @@
     const out = new Set(core);
     for (const id of core) addNeighbours(out, idx, id);
     return out;
+  }
+  // The first MAX_ALL_NODES of an ordered set of node ids.
+  function capNodes(ids) {
+    return ids.size <= MAX_ALL_NODES ? ids : new Set(Array.from(ids).slice(0, MAX_ALL_NODES));
   }
   function addNeighbours(set, idx, id) {
     for (const e of idx.out.get(id) || []) set.add(e.dst);
@@ -1420,21 +1546,34 @@
         showError(`The graph drawing failed (${method}): ${messageOf(err)}`);
       }
     }
+    // The nodes to draw, and how many of the attack surface had to be left out (see capNodes).
     function displayed() {
-      if (g.showAll) return new Set(idx.nodes.map((n) => n.id));
-      const ids = attackSurface(idx);
+      if (g.showAll) return {ids: new Set(idx.nodes.map((n) => n.id)), cut: 0};
+      const surface = attackSurface(idx);
+      const extras = [];
       for (const id of g.extras) {
         if (!idx.byId.has(id)) continue;
-        ids.add(id);
-        addNeighbours(ids, idx, id);
+        extras.push(id);
+        surface.delete(id);
       }
-      return ids;
+      // Nodes asked for (a selection, a node opened from another view) first, so they're never cut.
+      const ids = new Set(extras.concat(Array.from(surface)));
+      for (const id of extras) addNeighbours(ids, idx, id);
+      const kept = capNodes(ids);
+      return {ids: kept, cut: ids.size - kept.size};
     }
     function applyData() {
-      shown = displayed();
+      const d = displayed();
+      shown = d.ids;
       const data = graphData(idx, shown);
-      counts.textContent = `Showing ${data.nodes.length} of ${total} nodes and ${data.edges.length} edges`
-        + (g.showAll ? "." : ": the attack surface (nodes on attack paths, key assets and their neighbours).");
+      let what = ".";
+      if (!g.showAll) {
+        what = d.cut
+          ? `: the attack surface, cut to the first ${MAX_ALL_NODES} nodes (${d.cut} more aren't drawn; `
+            + "the other tabs list every finding, path and asset)."
+          : ": the attack surface (nodes on attack paths, key assets and their neighbours).";
+      }
+      counts.textContent = `Showing ${data.nodes.length} of ${total} nodes and ${data.edges.length} edges${what}`;
       callView("setData", data);
     }
     function applyHighlight() {
@@ -1536,7 +1675,7 @@
       g.focus = null;
     }
     if (target && !idx.byId.has(target)) target = null;
-    if (target && !g.showAll && !displayed().has(target)) g.extras.add(target);
+    if (target && !g.showAll && !displayed().ids.has(target)) g.extras.add(target);
     applyData();
     applyHighlight();
     if (target) selectNode(target, false);
@@ -1544,8 +1683,8 @@
   }
 
   function tooManyNodes(total) {
-    return `This scan's graph has ${total} nodes. Drawing more than ${MAX_ALL_NODES} at once is too slow, `
-      + "so the graph stays on the attack surface.";
+    return `This scan's graph has ${total} nodes, more than the ${MAX_ALL_NODES} this page draws at once, so `
+      + "it shows the attack surface instead. The Findings, Attack paths and Key assets tabs list everything.";
   }
 
   // The side panel's content for one node (or a prompt when none is selected).
@@ -1639,6 +1778,7 @@
     for (const id of Array.from(hs.selected)) if (!known.has(id)) hs.selected.delete(id);
     const viewedId = state.viewed ? str(state.viewed.profile.scan_id) : null;
     const scanRunning = jobRunning() && state.job.kind === "scan";
+    const blocked = scanRunning || !!state.busy; // deleting waits for these
 
     const main = h("section", {class: "card"}, h("h2", null, "Scans"));
     if (!scans.length) {
@@ -1652,7 +1792,9 @@
       };
       appendAll(main, [
         scanRunning ? h("p", {class: "notice"}, "A scan is running; deleting waits until it finishes.") : null,
-        table(["Compare", "Time", "Scan id", "Stored", "Score", "Actions"], scans.map((s) => {
+        !scanRunning && state.busy
+          ? h("p", {class: "notice"}, `${state.busy} Deleting waits until that's done.`) : null,
+        table(["Compare", "Time", "Scan id", "Stored", "Score", "Sources", "Actions"], scans.map((s) => {
           const box = h("input", {type: "checkbox", "aria-label": `Compare scan ${s.scan_id}`});
           box.checked = hs.selected.has(s.scan_id);
           box.addEventListener("change", guard(() => {
@@ -1666,10 +1808,11 @@
             h("span", null, codeEl(s.scan_id), s.scan_id === viewedId ? h("span", {class: "tag"}, "viewing") : null),
             s.saved === true ? "Saved (encrypted)" : "Unsaved (server memory only)",
             fmtScore(s.score),
+            scanSources(s.sources),
             h("span", {class: "actions"},
               button("View", () => viewScan(s.scan_id), {"aria-label": `View scan ${s.scan_id}`}),
               button("Delete", () => deleteScan(s), {
-                class: "danger", disabled: scanRunning, "aria-label": `Delete scan ${s.scan_id}`,
+                class: "danger", disabled: blocked, "aria-label": `Delete scan ${s.scan_id}`,
               })),
           ];
         }), "Scans, newest first"),
@@ -1678,8 +1821,9 @@
           button("Compare the latest two", compareLatest, {disabled: scans.length < 2}),
           hint),
         h("div", {class: "actions danger-zone"},
-          button("Delete all scans", deleteAll, {class: "danger", disabled: scanRunning}),
-          h("span", {class: "muted"}, "Every saved scan, the store's encryption key, and unsaved results.")),
+          button("Delete all scans", deleteAll, {class: "danger", disabled: blocked}),
+          h("span", {class: "muted"}, "Every saved scan, the store's encryption key, and unsaved results. "
+            + DOWNLOADS_STAY)),
       ]);
       syncCompare();
     }
@@ -1703,25 +1847,40 @@
     go("overview", true);
   }
 
+  // Which sources a scan ran, from GET /api/state: "macOS, Chrome; not run: OneDrive (Skipped)".
+  function scanSources(sources) {
+    const all = obj(sources);
+    const names = state.app.sources.filter((src) => own(all, src))
+      .concat(Object.keys(all).filter((src) => !state.app.sources.includes(src)).sort());
+    if (!names.length) return h("span", {class: "muted"}, "Unknown");
+    const ran = names.filter((src) => RAN.includes(all[src]));
+    const other = names.filter((src) => !RAN.includes(all[src]))
+      .map((src) => `${sourceName(src)} (${pick(STATUS_TEXT, all[src], str(all[src]) || "unknown")})`);
+    return [ran.map(sourceName).join(", ") || "None",
+      other.length ? h("span", {class: "muted"}, `; not run: ${other.join(", ")}`) : null];
+  }
+
   async function deleteScan(s) {
     const what = s.saved === true ? "saved scan" : "unsaved scan";
     if (!window.confirm(`Delete the ${what} ${s.scan_id} from ${fmtTime(s.created_at)}? This can't be undone.`)) {
       return;
     }
-    await api("DELETE", `/api/scans/${encodeURIComponent(s.scan_id)}`);
+    await change("DELETE", `/api/scans/${encodeURIComponent(s.scan_id)}`);
     const hs = state.history;
     hs.selected.delete(s.scan_id);
     if (hs.diff && (hs.diff.from === s.scan_id || hs.diff.to === s.scan_id)) hs.diff = null;
+    state.diffSeq++; // a comparison still on its way may involve the deleted scan
     await refreshState();
   }
 
   async function deleteAll() {
     const ok = window.confirm("Delete every saved scan and the store's encryption key, and forget unsaved "
-      + "results? This can't be undone. Connected accounts stay connected.");
+      + `results? This can't be undone. Connected accounts stay connected. ${DOWNLOADS_STAY}`);
     if (!ok) return;
-    await api("DELETE", "/api/scans");
+    await change("DELETE", "/api/scans");
     state.history.selected.clear();
     state.history.diff = null;
+    state.diffSeq++;
     await refreshState();
   }
 
@@ -1730,12 +1889,18 @@
     const ids = Array.from(state.history.selected).filter((id) => byId.has(id));
     if (ids.length !== 2) return;
     ids.sort((a, b) => num0(byId.get(a).created_at) - num0(byId.get(b).created_at));
-    const diff = await api("GET", `/api/diff?from=${encodeURIComponent(ids[0])}&to=${encodeURIComponent(ids[1])}`);
-    showDiff(diff);
+    await compare(`/api/diff?from=${encodeURIComponent(ids[0])}&to=${encodeURIComponent(ids[1])}`);
   }
 
   async function compareLatest() {
-    showDiff(await api("GET", "/api/diff"));
+    await compare("/api/diff");
+  }
+
+  // Only the answer to the latest comparison asked for is shown: an older one arriving late is dropped.
+  async function compare(path) {
+    const seq = ++state.diffSeq;
+    const diff = await api("GET", path);
+    if (seq === state.diffSeq) showDiff(diff);
   }
 
   function showDiff(diff) {
@@ -1757,11 +1922,20 @@
     }
     const brief = (x) => [sevChip(x.severity), " ", str(x.title), " ",
       h("span", {class: "muted"}, `${sourceName(x.source)}, risk ${fmtRisk(x.risk)}`)];
+    // Sources that didn't run in both scans: their findings are in neither list.
+    const statusOf = (x) => (x === "absent" ? "not in the scan" : pick(STATUS_TEXT, x, str(x) || "unknown"));
+    const skipped = Object.entries(obj(d.not_compared)).filter(([, v]) => isObj(v))
+      .map(([src, v]) => `${sourceName(src)} (${statusOf(v.from)} \u2192 ${statusOf(v.to)})`);
     return [
       h("h2", {tabindex: "-1"}, "Comparison"),
       h("p", null, "From ", codeEl(d.from), ` (${timeOf(d.from)}) to `, codeEl(d.to), ` (${timeOf(d.to)}).`),
+      skipped.length
+        ? h("p", {class: "notice"}, `Not compared, because they didn't run in both scans: ${skipped.join(", ")}. `
+          + "Their findings are left out of the lists below, and each score covers only its own scan's sources.")
+        : null,
       h("p", {class: "diff-score"}, "Score ", h("strong", null, fmtScore(score.from)), " \u2192 ",
-        h("strong", null, fmtScore(score.to)), `, change ${fmtChange(change)}${direction}.`),
+        h("strong", null, fmtScore(score.to)), `, change ${fmtChange(change)}`,
+        skipped.length ? " (the scans covered different sources, so this isn't like for like)." : `${direction}.`),
       diffList("New findings", d.new, brief),
       diffList("Resolved findings", d.resolved, brief),
       diffList("Severity changed", d.severity_changed, (x) => [
@@ -1789,6 +1963,7 @@
     }
     const form = state.scanForm;
     const running = jobRunning();
+    const busy = !running && !!state.busy;
     const err = h("p", {class: "form-error", "aria-live": "assertive"});
     const groups = [
       ["On this Mac", app.sources.filter((s) => app.local_sources.includes(s))],
@@ -1820,7 +1995,8 @@
           form.save = on;
         })),
       h("div", {class: "actions"},
-        h("button", {type: "submit", class: "primary", disabled: running}, running ? "A job is running\u2026" : "Start scan")),
+        h("button", {type: "submit", class: "primary", disabled: running || busy},
+          running ? "A job is running\u2026" : busy ? state.busy : "Start scan")),
       err);
     formEl.addEventListener("submit", guard((ev) => {
       ev.preventDefault();
@@ -1882,7 +2058,7 @@
       : `No connected ${name} account has ${GRANT_NAMES[grant]} access, so the scan will skip this source.`];
     if (demo) parts.push("Demo: synthetic results.");
     else if (app.clients[provider]) parts.push(`${name} OAuth client: set up.`);
-    else parts.push(`${name} OAuth client: not set up (${CLIENT_ENV[provider]} not set), so it will be skipped.`);
+    else parts.push(`${name} OAuth client: not set up (needs ${CLIENT_ENV[provider]}), so this source can't run.`);
     return parts.join(" ");
   }
 
@@ -1900,12 +2076,12 @@
       err.textContent = `Max Gmail messages must be a whole number from 1 to ${MAX_MESSAGES}.`;
       return;
     }
-    if (jobRunning()) {
-      err.textContent = "A job is already running. Wait for it to finish.";
+    if (jobRunning() || state.busy) {
+      err.textContent = jobRunning() ? "A job is already running. Wait for it to finish." : busyWait();
       return;
     }
-    const data = await api("POST", "/api/scans", {sources, offline: !!form.offline, max_messages: max, save: !!form.save});
-    adoptJob(data.job);
+    const body = {sources, offline: !!form.offline, max_messages: max, save: !!form.save};
+    await startJob("/api/scans", body, "job:scan");
     // On a narrow screen the log is below the long form: bring it into view.
     const panel = document.querySelector("#view .job-panel");
     if (panel && !panel.hidden) panel.scrollIntoView({block: "nearest"});
@@ -1916,22 +2092,22 @@
   function renderAccounts(el) {
     const app = state.app;
     const demo = app.mode === "demo";
-    const running = jobRunning();
+    const running = jobRunning() || !!state.busy; // account changes wait for both
     const notices = [];
     if (demo) {
       notices.push("Not available in demo mode: the accounts below are synthetic, and adding, granting and "
         + "removing accounts is turned off.");
     } else {
       if (!app.clients.google) {
-        notices.push(`Google sign-in isn't set up: set ${CLIENT_ENV.google} and start exposure-graph ui again. `
-          + "Until then, adding Google accounts and granting access are turned off.");
+        notices.push(`Google sign-in isn't set up: set ${CLIENT_ENV.google} (both are needed) and start `
+          + "exposure-graph ui again. Until then, adding Google accounts and granting access are turned off.");
       }
       if (!app.clients.microsoft) {
         notices.push(`Microsoft sign-in isn't set up: set ${CLIENT_ENV.microsoft} and start exposure-graph ui `
           + "again. Until then, adding Microsoft accounts is turned off.");
       }
     }
-    if (running) notices.push("Account changes wait until the running job finishes.");
+    if (jobRunning()) notices.push("Account changes wait until the running job finishes.");
 
     const accounts = app.accounts;
     const rows = accounts.map((a) => {
@@ -2004,8 +2180,8 @@
       submit.disabled = demo || running || !configured;
       const name = PROVIDER_NAMES[provider];
       if (demo) why.textContent = "Not available in demo mode.";
-      else if (running) why.textContent = "Wait for the running job to finish.";
-      else if (!configured) why.textContent = `${name} sign-in isn't set up (${CLIENT_ENV[provider]} not set).`;
+      else if (running) why.textContent = jobRunning() ? "Wait for the running job to finish." : busyWait();
+      else if (!configured) why.textContent = `${name} sign-in isn't set up (needs ${CLIENT_ENV[provider]}).`;
       else why.textContent = "Your browser opens for consent. Finish there; this page follows along.";
     }
     providerSel.addEventListener("change", guard(sync));
@@ -2045,19 +2221,17 @@
         return;
       }
     }
-    if (jobRunning()) {
-      err.textContent = "A job is already running. Wait for it to finish.";
+    if (jobRunning() || state.busy) {
+      err.textContent = jobRunning() ? "A job is already running. Wait for it to finish." : busyWait();
       return;
     }
     state.accountNotice = "";
-    const data = await api("POST", "/api/accounts", body);
-    adoptJob(data.job);
+    await startJob("/api/accounts", body, "job:account");
   }
 
   async function grantAccess(email, grant) {
     state.accountNotice = "";
-    const data = await api("POST", "/api/accounts/grant", {email, grant});
-    adoptJob(data.job);
+    await startJob("/api/accounts/grant", {email, grant}, "job:account");
   }
 
   async function removeAccount(provider, email) {
@@ -2067,9 +2241,34 @@
       + `token${revoke}.`)) {
       return;
     }
-    const data = await api("POST", "/api/accounts/remove", {provider, email});
-    state.accountNotice = str(data.message) || `Removed ${email}.`;
-    await refreshState();
+    if (jobRunning() || state.busy) return; // the buttons are off meanwhile; this is a late click
+    // Asking Google to revoke the token can take a few seconds: say so, and hold other changes.
+    state.busy = `Removing ${email}\u2026`;
+    state.accountNotice = state.busy;
+    renderBusy();
+    let data = null;
+    try {
+      // Tagged apart from the account jobs: removals aren't jobs, so only a removal that works clears it.
+      data = await change("POST", "/api/accounts/remove", {provider, email}, "account:remove");
+      state.accountNotice = str(data.message) || `Removed ${email}.`;
+      clearErrorTag("account:remove"); // an earlier refused removal is out of date
+      // Still busy while the list catches up, so the removed account's buttons don't come back meanwhile.
+      await refreshState();
+    } catch (err) {
+      if (!data) state.accountNotice = "";
+      throw err;
+    } finally {
+      state.busy = null;
+      renderBusy();
+    }
+  }
+
+  const busyWait = () => `${state.busy} Wait for it to finish.`;
+
+  // Show a synchronous change starting or ending: the header, and the views with buttons it holds.
+  function renderBusy() {
+    renderJobIndicator();
+    if (["scan", "accounts", "history"].includes(currentRoute())) render();
   }
 
   // ---- boot -----------------------------------------------------------------------------------
@@ -2102,7 +2301,9 @@
         state.viewed = null;
         state.job = null;
         state.history = {selected: new Set(), diff: null, scrollToDiff: false};
+        state.diffSeq++;
         state.accountNotice = "";
+        state.newScan = null;
         clearErrors();
         renderHeader();
         start();
@@ -2117,6 +2318,12 @@
     }));
     tabs.addEventListener("keydown", guard(onTabKey));
     $("download-json").addEventListener("click", guard(downloadProfile));
+    // Coming back to this tab: catch up with jobs and scans started or changed in another one.
+    document.addEventListener("visibilitychange", guard(() => {
+      if (document.visibilityState === "visible") return catchUp();
+      return undefined;
+    }));
+    window.addEventListener("focus", guard(() => catchUp()));
 
     if (!takeTokenFromUrl()) state.token = storedToken();
     start();

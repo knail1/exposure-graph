@@ -4,7 +4,8 @@
 
 - RealService wires the real backend the way the CLI does: AccountStore and
   ProfileStore over the Keychain, `cli.build_collectors`, `scan.scan`,
-  `cli.setup_hints`, and the consent flows through `auth.connect`.
+  `cli.setup_hints` (reworded for a running server), and the consent flows
+  through `auth.connect` (their failures explained by `sign_in_failure`).
 - DemoService serves synthetic data from `exposure_graph.demo` with in-memory
   stores. It never reads this Mac, the Keychain, ~/.exposure-graph or the
   network, and it refuses account changes.
@@ -15,6 +16,12 @@ A job that raises ends in state "error" with a message naming only the
 exception type, because exception text can carry tokens, paths or addresses
 (the policy of `scan.run_collectors`). Deleting scans and removing an account
 happen in the request, but never while a job they would race with is running.
+When the server stops, `stop_jobs` has a running scan unwind at its next
+progress report, so it removes its temporary files (see JobCancelled).
+
+History is per source: a scan carries first_seen forward from the last scan
+in which each source ran (ScanHistory), and comparisons leave out sources
+that didn't run in both scans (compare_scans).
 
 Every outside dependency (stores, collector factory, clock, OAuth clients and
 flows, token revocation, URL opener, device id) can be injected, so tests run
@@ -41,7 +48,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 from .. import cli
 from .. import scan as scan_mod
-from ..auth import connect, google
+from ..auth import connect, google, microsoft
 from ..auth.accounts import Account
 from ..model import ScanContext, SourceStatus
 from ..report.diff import diff_profiles
@@ -51,6 +58,8 @@ from ..system import CommandResult, subprocess_runner
 MAX_JOBS = 20  # jobs kept for polling (the newest)
 MAX_EVENTS = 1000  # progress events kept per job (the newest)
 MAX_UNSAVED_SCANS = 20  # results of save=false scans kept in memory (the newest)
+MAX_HISTORY_SCANS = 20  # saved scans a new scan reads, newest first, for each source's last run
+RAN = frozenset({SourceStatus.OK.value, SourceStatus.PARTIAL.value})  # a source with these statuses ran
 MAX_MESSAGES = 20000
 DEFAULT_MAX_MESSAGES = 2000
 
@@ -69,7 +78,44 @@ NO_CLIENT = {
     "microsoft": "MICROSOFT_CLIENT_ID is not set. Set it in the environment and start exposure-graph ui "
                  "again (docs/specs/backend.md, section 4).",
 }
+# Google refuses the code exchange without the "Desktop app" client's secret, even though it isn't
+# confidential (docs/specs/email-oauth-connector.md, section 5.2), so a consent would only fail at the end.
+NO_SECRET = ("GOOGLE_CLIENT_SECRET is not set. Google needs the \"Desktop app\" client's secret as well as "
+             "its id: set GOOGLE_CLIENT_SECRET in the environment and start exposure-graph ui again "
+             "(docs/specs/backend.md, section 4).")
 RUNNING = {"scan": "the running scan", "account": "the account connection in progress"}
+STOPPING = "exposure-graph ui is stopping. Start it again to run another job."
+# cli.FULL_DISK_ACCESS_HINT ends "then run the scan again", which isn't enough here: macOS gives the
+# permission only to programs started after the terminal app is reopened, so this server must be started
+# again from the new terminal window (with a new link, and the OAuth client variables set again).
+UI_FULL_DISK_ACCESS_HINT = (
+    "Some checks need Full Disk Access. Grant it to your terminal app in System Settings > Privacy & "
+    "Security > Full Disk Access and choose Quit & Reopen when macOS asks (or quit the terminal app and "
+    "open it again): only programs started after that get the access. Then, in the new terminal window, "
+    "export GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET (and MICROSOFT_CLIENT_ID) again if you set them by "
+    "hand, start exposure-graph ui again, and open the new link it prints. This page's link stops working "
+    "when the old server stops."
+)
+PROVIDER_NAMES = {"google": "Google", "microsoft": "Microsoft"}
+# OAuth error codes a failed sign-in may name (RFC 6749 sections 4.1.2.1 and 5.2, OpenID Connect, and
+# the providers' own). Only these are shown: the redirect's `error` value can come from any local page
+# that finds the loopback port, and anything else is reported as unrecognised.
+OAUTH_CODES = frozenset({
+    "access_denied", "admin_policy_enforced", "consent_required", "interaction_required", "invalid_client",
+    "invalid_grant", "invalid_request", "invalid_scope", "login_required", "org_internal", "server_error",
+    "temporarily_unavailable", "unauthorized_client", "unsupported_grant_type", "unsupported_response_type",
+})
+CLIENT_CODES = frozenset({"invalid_client", "invalid_request", "unauthorized_client"})  # a setup problem
+CLIENT_CHECK = {
+    "google": "Check that GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are the id and secret of the same "
+              "\"Desktop app\" OAuth client",
+    "microsoft": "Check MICROSOFT_CLIENT_ID (and MICROSOFT_TENANT, if you set it) against the app "
+                 "registration",
+}
+# The fixed shapes of the OAuthError messages auth/oauth.py, google.py and microsoft.py raise.
+TOKEN_FAILED = re.compile(r"(?:code exchange|Microsoft token request) failed: HTTP ([0-9]{3}) ?(.*)", re.S)
+NOT_GRANTED = re.compile(r"consent was not granted: (.*)", re.S)
+WRONG_ACCOUNT = re.compile(r"signed in as a different account than requested \((.*?)\); ", re.S)
 # Demo scans get a home folder that doesn't exist, a runner that runs nothing and a transport that
 # sends nothing, so a demo collector can't read this Mac or reach the network even by mistake.
 DEMO_HOME = Path("/nonexistent/exposure-graph-demo")
@@ -107,6 +153,16 @@ class Conflict(ApiError):
     status = 409
 
 
+class JobCancelled(BaseException):
+    """Raised in a scan's thread, at its next progress report, once the server is stopping.
+
+    The scan then unwinds through its `finally` blocks, which remove the temporary copies it made
+    (Chrome's Cookies and Login Data, TCC.db), instead of being frozen mid-way in its daemon thread
+    when the interpreter exits. A BaseException, so the collectors' `except Exception` handlers and
+    scan.run_collectors don't catch it.
+    """
+
+
 class JobFailed(Exception):
     """A job outcome whose message we wrote ourselves, so it's safe to show."""
 
@@ -131,6 +187,86 @@ def failure_message(kind: str, e: BaseException) -> str:
     return f"The request failed unexpectedly ({name})."
 
 
+def setup_hints(profile: dict) -> list[str]:
+    """cli.setup_hints, worded for this page: see UI_FULL_DISK_ACCESS_HINT."""
+    return [UI_FULL_DISK_ACCESS_HINT if hint == cli.FULL_DISK_ACCESS_HINT else hint
+            for hint in cli.setup_hints(profile)]
+
+
+def sign_in_failure(provider: str, e: google.OAuthError, expected: str) -> str:
+    """Why a consent flow failed and what to do next, in our own words, as the CLI would show it.
+
+    The auth modules raise OAuthError with fixed sentences. This recognises those shapes and passes on
+    only what is safe to show: an OAuth error code from OAUTH_CODES, an HTTP status, and the address the
+    person signed in with (from the provider's ID token, checked against EMAIL). Nothing else of the
+    exception's text reaches the page.
+    """
+    name = PROVIDER_NAMES.get(provider, "The provider")
+    text = str(e)
+    if text.startswith("timed out waiting for the browser consent"):
+        example = (" (for example \"Access blocked\", when the account isn't a test user of the OAuth "
+                   "app)" if provider == "google" else "")
+        return (f"The sign-in didn't finish: no answer came back from the browser within 5 minutes, so "
+                f"nothing was stored. If {name} showed an error page instead of the consent screen{example}, "
+                "fix what it says, then try again.")
+    match = NOT_GRANTED.fullmatch(text)
+    if match:
+        code = match.group(1).strip()
+        if code == "access_denied":
+            return ("The sign-in was declined in the browser (access_denied), so nothing was stored. Try "
+                    "again and allow access.")
+        if code in OAUTH_CODES:
+            return f"{name} refused the sign-in ({code}), so nothing was stored. Try again."
+        return "The sign-in ended with an error this app doesn't recognise, so nothing was stored. Try again."
+    match = TOKEN_FAILED.fullmatch(text)
+    if match:
+        code = match.group(2).strip()
+        what = f"HTTP {match.group(1)} {code}" if code in OAUTH_CODES else f"HTTP {match.group(1)}"
+        if code in CLIENT_CODES:
+            return (f"{name} refused this app's OAuth client while finishing the sign-in ({what}), so "
+                    f"nothing was stored. {CLIENT_CHECK.get(provider, 'Check the OAuth client')}, then start "
+                    "exposure-graph ui again.")
+        if code == "invalid_grant":
+            return (f"{name} refused the sign-in code ({what}); it may have expired. Nothing was stored. "
+                    "Try again.")
+        return f"{name} couldn't finish the sign-in ({what}), so nothing was stored. Try again."
+    if text.startswith("code exchange failed; "):  # Microsoft: the code was refused
+        return f"{name} refused the sign-in code; it may have expired. Nothing was stored. Try again."
+    match = WRONG_ACCOUNT.match(text)
+    if match:
+        used = match.group(1).strip().lower()
+        if len(used) <= 254 and EMAIL.fullmatch(used):
+            who = f"You signed in as {used}"
+            if expected and expected.strip().lower() != used:
+                who += f", not {expected.strip()}"
+            elif expected:  # Google also checks the account id: same address, another account
+                who += ", but not as the account connected before (its account id differs)"
+        elif expected:
+            who = f"You signed in with a different account than {expected.strip()}"
+        else:
+            who = "You signed in with a different account"
+        if provider == "google":
+            return (f"{who}, so that sign-in was revoked and nothing was stored. Try again with the right "
+                    "account. Gmail ignores dots in addresses and a Workspace alias signs in as its primary "
+                    "address, so enter the address Google shows for the account.")
+        return (f"{who}, so nothing was stored. {name} has no revoke API: remove the app's access at "
+                f"{microsoft.REVOKE_HELP_URL['personal']} (personal) or "
+                f"{microsoft.REVOKE_HELP_URL['work_or_school']} (work or school), then try again with the "
+                "right account.")
+    if text.startswith("no refresh token returned"):
+        if provider == "google":
+            return ("Google didn't return a refresh token, so nothing was stored. Remove this app's access "
+                    "at https://myaccount.google.com/permissions, then connect again.")
+        return (f"{name} didn't return a refresh token, so nothing was stored. Check that the app "
+                "registration allows offline_access, then connect again.")
+    if text.startswith("state mismatch"):
+        return ("The answer that reached exposure-graph didn't belong to this sign-in (state mismatch), so "
+                "it was refused and nothing was stored. Try again.")
+    hint = " (the account may be of a kind MICROSOFT_TENANT doesn't allow)" if provider == "microsoft" else ""
+    return (f"The sign-in didn't finish ({type(e).__name__}): {name}'s answer didn't pass this app's "
+            f"checks{hint}, so nothing was stored. Try again.")
+
+
 # --- jobs -------------------------------------------------------------------------
 
 
@@ -141,11 +277,13 @@ class Job:
     started_at: float
     state: str = "running"  # "running" | "done" | "error"
     finished_at: float | None = None
-    events: list[dict] = field(default_factory=list)  # never mutated once appended
+    events: list[dict] = field(default_factory=list)  # the newest MAX_EVENTS, never mutated once appended
+    event_count: int = 0  # events ever added; each event's `seq` is its 0-based position among them
     message: str | None = None
     scan_id: str | None = None
     saved: bool | None = None
     hints: list[str] = field(default_factory=list)
+    finished: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         return {
@@ -245,8 +383,9 @@ def open_system_settings(url: str) -> bool:
 
 
 def client_ids_set() -> dict[str, bool]:
-    """Whether each provider's OAuth client id is set (GOOGLE_CLIENT_ID, MICROSOFT_CLIENT_ID)."""
-    return {"google": bool(os.environ.get("GOOGLE_CLIENT_ID")),
+    """Whether each provider's OAuth client is set in the environment: GOOGLE_CLIENT_ID and
+    GOOGLE_CLIENT_SECRET (Google needs both), MICROSOFT_CLIENT_ID (a public client, no secret)."""
+    return {"google": bool(os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET")),
             "microsoft": bool(os.environ.get("MICROSOFT_CLIENT_ID"))}
 
 
@@ -305,6 +444,105 @@ class MemoryProfileStore:
             self._rows.clear()
 
 
+# --- history: which sources each scan ran -------------------------------------------
+
+
+def source_statuses(profile: dict) -> dict[str, str]:
+    """Each source's status in a profile (ok, partial, skipped, permission_denied, reauth_required, error)."""
+    sources = profile.get("sources")
+    if not isinstance(sources, dict):
+        return {}
+    return {str(name): str(v.get("status")) for name, v in sources.items() if isinstance(v, dict)}
+
+
+def _ran(profile: dict) -> set[str]:
+    return {name for name, status in source_statuses(profile).items() if status in RAN}
+
+
+def _findings_of(profile: dict, sources: set[str]) -> list[dict]:
+    return [f for f in profile.get("findings", []) if isinstance(f, dict) and f.get("source") in sources]
+
+
+def _in_order(names) -> list[str]:
+    """Source names in the standard order, then any others alphabetically."""
+    known = [s for s in cli.ALL_SOURCES if s in names]
+    return known + sorted(set(names) - set(known))
+
+
+def compare_scans(old: dict, new: dict) -> dict:
+    """report/diff.py's diff over the sources that ran in both scans, plus `not_compared` for the rest.
+
+    A source that didn't run in one of the scans (left out, skipped, failed or refused) says nothing
+    about its findings, so they are neither new nor resolved. Comparing whole profiles instead would
+    list every finding of a source the newer scan left out as resolved. `not_compared` maps each such
+    source to its status in the older and newer scan ("absent" when the scan didn't include it). The
+    overall scores are each scan's own, so they only compare like for like when it is empty.
+    """
+    before, after = source_statuses(old), source_statuses(new)
+    names = _in_order(set(before) | set(after))
+    compared = _ran(old) & _ran(new)
+
+    def compared_only(profile: dict) -> dict:
+        return {**profile, "findings": _findings_of(profile, compared)}
+
+    out = diff_profiles(compared_only(old), compared_only(new))
+    out["not_compared"] = {s: {"from": before.get(s, "absent"), "to": after.get(s, "absent")}
+                           for s in names if s not in compared}
+    return out
+
+
+class ScanHistory:
+    """The store `scan.scan` is handed: it reads history per source, and saves only when asked.
+
+    scan.scan carries each finding's first_seen forward from store.latest() alone. A scan of fewer
+    sources, or one where a source was skipped or failed, would then make every finding of the other
+    sources look new on the next scan, for good; and an unsaved scan would get no history at all. So
+    latest() returns the newest saved profile with its findings replaced, source by source, by those of
+    the newest saved scan (of the last MAX_HISTORY_SCANS) in which that source ran (ok or partial).
+
+    As in scan.scan, an unreadable newest scan stops a scan that would be saved before it starts. An
+    unreadable older scan only means less history.
+    """
+
+    def __init__(self, profiles, *, sources: Sequence[str], save: bool,
+                 known: Callable[[str], dict[str, str] | None] = lambda scan_id: None):
+        self._profiles, self._sources, self._save = profiles, set(sources), save
+        self._known = known  # a scan's source statuses when already known, to skip loading it
+
+    def latest(self) -> tuple[str, dict] | None:
+        try:
+            rows = self._profiles.list()
+            if not rows:
+                return None
+            newest = self._profiles.load(rows[0][0])["profile"]
+        except Exception:  # noqa: BLE001 - re-raised when the scan would be saved
+            if self._save:
+                raise
+            return None  # nothing will be saved, so a broken store only costs the history
+        findings: list[dict] = []
+        wanted = set(self._sources)
+        for i, (scan_id, _) in enumerate(rows[:MAX_HISTORY_SCANS]):
+            profile = newest
+            if i:
+                known = self._known(scan_id)
+                if known is not None and not {s for s, status in known.items() if status in RAN} & wanted:
+                    continue  # it ran none of the sources still wanted
+                try:
+                    profile = self._profiles.load(scan_id)["profile"]
+                except Exception:  # noqa: BLE001 - an unreadable older scan only means less history
+                    continue
+            found = _ran(profile) & wanted
+            findings += _findings_of(profile, found)
+            wanted -= found
+            if not wanted:
+                break
+        return rows[0][0], {"profile": {**newest, "findings": findings}}
+
+    def save(self, scan_id: str, created_at: float, payload: dict) -> None:
+        if self._save:
+            self._profiles.save(scan_id, created_at, payload)
+
+
 # --- the service --------------------------------------------------------------------
 
 
@@ -322,8 +560,10 @@ class _Service:
         self._running: Job | None = None
         self._latest: Job | None = None
         self._busy = False  # a synchronous change (deleting scans, removing an account) is under way
+        self._stopping = False  # the server is shutting down: no new jobs, and a running scan stops
         self._unsaved: dict[str, dict] = {}  # scan id -> profile, oldest first
-        self._scores: dict[str, float] = {}  # scan id -> overall score, so listing doesn't decrypt again
+        # scan id -> (overall score, each source's status), so listing doesn't decrypt again
+        self._summaries: dict[str, tuple[float, dict[str, str]]] = {}
 
     # --- provided by subclasses ---
 
@@ -362,10 +602,13 @@ class _Service:
         }
 
     def scans(self) -> list[dict]:
-        """Saved and unsaved scans, newest first."""
-        return [{"scan_id": scan_id, "created_at": created_at, "saved": saved,
-                 "score": self._score(scan_id, saved)}
-                for scan_id, created_at, saved in self._scan_rows()]
+        """Saved and unsaved scans, newest first, with each one's score and its sources' statuses."""
+        out = []
+        for scan_id, created_at, saved in self._scan_rows():
+            score, sources = self._summary(scan_id, saved)
+            out.append({"scan_id": scan_id, "created_at": created_at, "saved": saved, "score": score,
+                        "sources": sources})
+        return out
 
     def _scan_rows(self) -> list[tuple[str, float, bool]]:
         rows = [(scan_id, created_at, True) for scan_id, created_at in self._profiles.list()]
@@ -374,20 +617,26 @@ class _Service:
         rows.sort(key=lambda r: -r[1])
         return rows
 
-    def _score(self, scan_id: str, saved: bool) -> float | None:
+    def _summary(self, scan_id: str, saved: bool) -> tuple[float | None, dict[str, str]]:
         with self._lock:
-            if scan_id in self._scores:
-                return self._scores[scan_id]
+            if scan_id in self._summaries:
+                score, sources = self._summaries[scan_id]
+                return score, dict(sources)
             profile = None if saved else self._unsaved.get(scan_id)
         try:
             if profile is None:
                 profile = self._profiles.load(scan_id)["profile"]
-            score = float(profile["score"]["overall"])
+            score, sources = float(profile["score"]["overall"]), source_statuses(profile)
         except Exception:  # noqa: BLE001 - a scan that can't be read is listed without a score
-            return None
+            return None, {}
         with self._lock:
-            self._scores[scan_id] = score
-        return score
+            self._summaries[scan_id] = (score, sources)
+        return score, dict(sources)
+
+    def _known_sources(self, scan_id: str) -> dict[str, str] | None:
+        with self._lock:
+            summary = self._summaries.get(scan_id)
+        return dict(summary[1]) if summary else None
 
     def _load(self, scan_id: str) -> tuple[dict, bool]:
         """A scan's profile and whether it's saved. Unsaved results are checked first."""
@@ -404,7 +653,7 @@ class _Service:
 
     def get_scan(self, scan_id: str) -> dict:
         profile, saved = self._load(scan_id)
-        return {"profile": profile, "saved": saved, "hints": cli.setup_hints(profile)}
+        return {"profile": profile, "saved": saved, "hints": setup_hints(profile)}
 
     def delete_scan(self, scan_id: str) -> dict:
         with self._exclusive(blocked_by=("scan",)):
@@ -413,7 +662,7 @@ class _Service:
             if not found and not self._profiles.delete(scan_id):
                 raise NotFound("There is no scan with that id.")
             with self._lock:
-                self._scores.pop(scan_id, None)
+                self._summaries.pop(scan_id, None)
         return {"deleted": [scan_id]}
 
     def delete_all(self) -> dict:
@@ -422,11 +671,14 @@ class _Service:
             self._profiles.delete_all()
             with self._lock:
                 self._unsaved.clear()
-                self._scores.clear()
+                self._summaries.clear()
         return {"deleted": "all"}
 
     def diff(self, from_id: str | None, to_id: str | None) -> dict:
-        """Compare two scans; by default the latest two, the older one as `from` (as the CLI does)."""
+        """Compare two scans; by default the latest two, the older one as `from` (as the CLI does).
+
+        Only sources that ran in both are compared (see compare_scans).
+        """
         ids = [scan_id for scan_id, _, _ in self._scan_rows()]
         to_id = to_id or (ids[0] if ids else None)
         from_id = from_id or (ids[1] if len(ids) > 1 else None)
@@ -434,7 +686,7 @@ class _Service:
             raise BadRequest("Comparing needs two scans. Run another scan first.")
         old, _ = self._load(from_id)
         new, _ = self._load(to_id)
-        return diff_profiles(old, new)
+        return compare_scans(old, new)
 
     def open_url(self, body: dict) -> dict:
         url = body.get("url")
@@ -459,34 +711,47 @@ class _Service:
 
     def _run_scan(self, job: Job, request: ScanRequest) -> str:
         collectors, ctx = self._prepare_scan(job, request)
-        profile = scan_mod.scan(collectors, ctx, self._profiles if request.save else None)
+        store = ScanHistory(self._profiles, sources=request.sources, save=request.save,
+                            known=self._known_sources)
+        profile = scan_mod.scan(collectors, ctx, store)
         scan_id = profile["scan_id"]
-        hints = cli.setup_hints(profile)
+        hints = setup_hints(profile)
         with self._lock:
             if not request.save:
                 self._unsaved[scan_id] = profile
                 while len(self._unsaved) > MAX_UNSAVED_SCANS:
                     dropped = next(iter(self._unsaved))
                     del self._unsaved[dropped]
-                    self._scores.pop(dropped, None)
-            self._scores[scan_id] = float(profile["score"]["overall"])
+                    self._summaries.pop(dropped, None)
+            self._summaries[scan_id] = (float(profile["score"]["overall"]), source_statuses(profile))
             job.scan_id, job.saved, job.hints = scan_id, request.save, hints
         return _scan_message(profile, request.save)
 
     def _progress(self, job: Job) -> Callable:
-        return lambda event: self._add_event(job, event.source, event.stage, event.counts)
+        def report(event) -> None:
+            if self._stopping:
+                raise JobCancelled
+            self._add_event(job, event.source, event.stage, event.counts)
+
+        return report
 
     def _add_event(self, job: Job, source: str, stage: str, counts: dict | None = None) -> None:
         clean = {str(k): v for k, v in (counts or {}).items()
                  if isinstance(v, (int, float)) and math.isfinite(v)}
         event = {"source": str(source), "stage": str(stage), "counts": clean, "t": self._clock()}
         with self._lock:
+            # seq lets the page tell new events from old once the oldest are dropped and the list's
+            # length stops growing.
+            event["seq"] = job.event_count
+            job.event_count += 1
             job.events.append(event)
             if len(job.events) > MAX_EVENTS:
                 del job.events[0]
 
     def _start_job(self, kind: str, work: Callable[[Job], str | None]) -> dict:
         with self._lock:
+            if self._stopping:
+                raise Conflict(STOPPING)
             if self._running is not None:
                 raise Conflict(f"Wait for {RUNNING[self._running.kind]} to finish, then try again.")
             if self._busy:
@@ -509,6 +774,8 @@ class _Service:
     def _run_job(self, job: Job, work: Callable[[Job], str | None]) -> None:
         try:
             message = work(job)
+        except JobCancelled:
+            self._finish(job, "error", "Stopped: the server was shut down before the scan finished.")
         except JobFailed as e:
             self._finish(job, "error", e.message)
         except Exception as e:  # noqa: BLE001 - a job reports its failure; the server keeps going
@@ -521,6 +788,23 @@ class _Service:
             job.state, job.message, job.finished_at = state, message, self._clock()
             if self._running is job:
                 self._running = None
+        job.finished.set()
+
+    def stop_jobs(self) -> str | None:
+        """For shutting down: refuse new jobs, and have a running scan stop at its next progress report
+        (see JobCancelled). Returns the running job's kind, if one is running.
+
+        A running account connection is left alone: it holds no files, and is only waiting for the browser.
+        """
+        with self._lock:
+            self._stopping = True
+            return self._running.kind if self._running is not None else None
+
+    def wait_idle(self, timeout: float) -> bool:
+        """Wait up to `timeout` seconds for the running job, if any, to finish. True if none is running."""
+        with self._lock:
+            job = self._running
+        return job is None or job.finished.wait(timeout)
 
     @contextmanager
     def _exclusive(self, blocked_by: Sequence[str]) -> Iterator[None]:
@@ -585,7 +869,9 @@ class RealService(_Service):
         return [account_summary(a) for a in self._accounts.list()]
 
     def clients(self) -> dict[str, bool]:
-        return {"google": self._google_client() is not None,
+        """Whether each provider's OAuth client can run a sign-in (Google needs the secret too)."""
+        google_client = self._google_client()
+        return {"google": google_client is not None and bool(google_client.client_secret),
                 "microsoft": self._microsoft_client() is not None}
 
     def _prepare_scan(self, job: Job, request: ScanRequest) -> tuple[list, ScanContext]:
@@ -603,9 +889,12 @@ class RealService(_Service):
         return collectors, ctx
 
     def _client(self, provider: str):
+        """The provider's OAuth client for a sign-in, or a 400 saying which variable to set."""
         client = self._google_client() if provider == "google" else self._microsoft_client()
         if client is None:
             raise BadRequest(NO_CLIENT[provider])
+        if provider == "google" and not client.client_secret:
+            raise BadRequest(NO_SECRET)
         return client
 
     def add_account(self, body: dict) -> dict:
@@ -616,12 +905,15 @@ class RealService(_Service):
 
         def work(job: Job) -> str:
             self._add_event(job, provider, "waiting_for_consent")
-            account = connect.add_account(
-                self._accounts, provider, email, grants,
-                google_client=client if provider == "google" else None,
-                microsoft_client=client if provider == "microsoft" else None,
-                google_flow=self._google_flow, microsoft_flow=self._microsoft_flow, clock=self._clock,
-            )
+            try:
+                account = connect.add_account(
+                    self._accounts, provider, email, grants,
+                    google_client=client if provider == "google" else None,
+                    microsoft_client=client if provider == "microsoft" else None,
+                    google_flow=self._google_flow, microsoft_flow=self._microsoft_flow, clock=self._clock,
+                )
+            except google.OAuthError as e:  # also Microsoft's: one class in auth/oauth.py
+                raise JobFailed(sign_in_failure(provider, e, email)) from None
             self._add_event(job, provider, "connected")
             granted = sorted(connect.account_grants(account))
             text = f"Connected {account.email}"
@@ -646,8 +938,11 @@ class RealService(_Service):
 
         def work(job: Job) -> str:
             self._add_event(job, "google", "waiting_for_consent")
-            updated, granted = connect.add_grant(self._accounts, account, grant, google_client=client,
-                                                 flow=self._google_flow)
+            try:
+                updated, granted = connect.add_grant(self._accounts, account, grant, google_client=client,
+                                                     flow=self._google_flow)
+            except google.OAuthError as e:
+                raise JobFailed(sign_in_failure("google", e, account.email)) from None
             if not granted:
                 raise JobFailed(f"{grant.capitalize()} access was not granted (it may have been unticked on "
                                 "the consent screen); the account keeps its other access.")
