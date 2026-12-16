@@ -128,8 +128,10 @@ class LoopbackReceiver:
 
     It answers only requests that carry `code` or `error`, never logs the
     request line (it contains the authorization code), and stops after one
-    hit or the timeout. `redirect_host` lets a provider use a registered
-    name such as "localhost" while the socket stays bound to 127.0.0.1.
+    hit or the timeout. A connection that sends no request within 2 seconds
+    is dropped, so it can't hold up the wait. `redirect_host` lets a
+    provider use a registered name such as "localhost" while the socket
+    stays bound to 127.0.0.1.
     """
 
     def __init__(self, bind_host: str = "127.0.0.1", redirect_host: str | None = None):
@@ -137,6 +139,11 @@ class LoopbackReceiver:
         self.result = result
 
         class Handler(BaseHTTPRequestHandler):
+            # Seconds a connection gets to send its request. Without a limit, a connection that sends
+            # nothing (a browser's unused preconnect, any local process) would hold the single-threaded
+            # wait, and with it the timeout and a cancel, for as long as it stayed open.
+            timeout = 2
+
             def do_GET(self):  # noqa: N802
                 q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
                 if "code" not in q and "error" not in q:

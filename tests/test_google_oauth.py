@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import socket
 import threading
 import time
 import urllib.error
@@ -148,6 +149,40 @@ def test_a_cancel_while_the_receiver_is_polling_ends_the_wait():
         google.run_loopback_flow(CLIENT, open_browser=lambda url: opened.set(), http=FakeHttp(), timeout=10,
                                  cancelled=cancel.is_set)
     assert 0.7 < time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize("sent", [b"", b"GET /?code=abc"])
+@pytest.mark.parametrize("ending", ["cancel", "timeout"])
+def test_a_connection_that_sends_no_request_doesnt_hold_up_the_wait(sent, ending):
+    """A browser's unused preconnect, or any local process, connecting and sending nothing (or half a
+    request line): the wait still ends on a cancel or at its timeout, not when that connection closes."""
+    cancel, held = threading.Event(), []
+
+    def fake_browser(url):
+        q = query(url)
+        port = int(q["redirect_uri"].rsplit(":", 1)[1])
+        conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+        held.append(conn)
+        conn.sendall(sent)
+        timers = [threading.Timer(10, conn.close)]  # so a regression fails instead of hanging
+        if ending == "cancel":
+            timers.append(threading.Timer(0.5, cancel.set))
+        for timer in timers:
+            timer.daemon = True
+            timer.start()
+
+    started = time.monotonic()
+    try:
+        error = oauth.ConsentCancelled if ending == "cancel" else google.OAuthError
+        with pytest.raises(error) as e:
+            google.run_loopback_flow(CLIENT, open_browser=fake_browser, http=FakeHttp(),
+                                     timeout=30 if ending == "cancel" else 1, cancelled=cancel.is_set)
+        assert time.monotonic() - started < 5
+        if ending == "timeout":
+            assert str(e.value) == "timed out waiting for the browser consent"
+    finally:
+        for conn in held:
+            conn.close()
 
 
 def test_a_cancel_after_the_answer_came_back_still_finishes():
