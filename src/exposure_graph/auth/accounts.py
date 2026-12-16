@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from ..http import Transport, urllib_transport
-from . import google
+from . import google, microsoft
 
 KEYRING_SERVICE = "exposure-graph"
 DEFAULT_HOME = Path(os.environ.get("EXPOSURE_GRAPH_HOME", Path.home() / ".exposure-graph"))
@@ -143,19 +143,22 @@ class AccountStore:
         return token
 
 
-class GoogleCredentials:
-    """Hands out a valid access token for one account, refreshing when needed."""
+class OAuthCredentials:
+    """Hands out a valid access token for one account, refreshing when needed.
+
+    Refreshes when less than `skew` seconds remain or when a caller saw a 401
+    (`force_refresh`). If the provider rotates the refresh token, the new one
+    replaces the stored one. Subclasses supply the provider's refresh call.
+    """
 
     def __init__(
         self,
-        client: google.ClientConfig,
         account: Account,
         store: AccountStore,
         http: Transport = urllib_transport,
         clock: Callable[[], float] = time.time,
         skew: float = 60,
     ):
-        self.client = client
         self.account = account
         self.store = store
         self.http = http
@@ -163,6 +166,9 @@ class GoogleCredentials:
         self.skew = skew
         self._access_token: str | None = None
         self._expires_at = 0.0
+
+    def _refresh(self, refresh_token: str) -> google.TokenSet:
+        raise NotImplementedError
 
     def seed(self, tokens: google.TokenSet) -> None:
         """Use the access token from a fresh consent instead of refreshing right away."""
@@ -179,9 +185,60 @@ class GoogleCredentials:
         rt = self.store.refresh_token(self.account)
         if not rt:
             raise google.ReauthRequired(f"no refresh token stored for {self.account.email}")
-        tokens = google.refresh(self.client, rt, self.http)
+        tokens = self._refresh(rt)
         if tokens.refresh_token and tokens.refresh_token != rt:
             self.store.add(self.account, tokens.refresh_token)  # rotation
         self._access_token = tokens.access_token
         self._expires_at = tokens.expires_at
         return self._access_token
+
+
+class GoogleCredentials(OAuthCredentials):
+    def __init__(
+        self,
+        client: google.ClientConfig,
+        account: Account,
+        store: AccountStore,
+        http: Transport = urllib_transport,
+        clock: Callable[[], float] = time.time,
+        skew: float = 60,
+    ):
+        super().__init__(account, store, http, clock, skew)
+        self.client = client
+
+    def _refresh(self, refresh_token: str) -> google.TokenSet:
+        return google.refresh(self.client, refresh_token, self.http)
+
+
+class MicrosoftCredentials(OAuthCredentials):
+    def __init__(
+        self,
+        client: microsoft.ClientConfig,
+        account: Account,
+        store: AccountStore,
+        http: Transport = urllib_transport,
+        clock: Callable[[], float] = time.time,
+        skew: float = 60,
+    ):
+        super().__init__(account, store, http, clock, skew)
+        self.client = client
+
+    def _refresh(self, refresh_token: str) -> google.TokenSet:
+        return microsoft.refresh(self.client, refresh_token, self.http)
+
+
+def credentials_for(
+    account: Account,
+    store: AccountStore,
+    google_client: google.ClientConfig | None = None,
+    microsoft_client: microsoft.ClientConfig | None = None,
+    http: Transport = urllib_transport,
+) -> OAuthCredentials:
+    """The right credentials object for an account's provider."""
+    if account.provider == "google" and google_client:
+        return GoogleCredentials(google_client, account, store, http)
+    if account.provider == "microsoft" and microsoft_client:
+        return MicrosoftCredentials(microsoft_client, account, store, http)
+    raise google.OAuthError(
+        f"no OAuth client configured for {account.provider}; see docs/specs/email-oauth-connector.md"
+    )

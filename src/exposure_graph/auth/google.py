@@ -8,23 +8,48 @@ Ported from athena's `internal/email/oauth.go` and `cmd/scanner`, with these
 changes: PKCE, a nonce and validated ID token instead of userinfo-by-query-string,
 `login_hint` plus an expected-email check to target a specific mailbox, and
 explicit refresh/revoke helpers.
+
+Grants: each source asks for its own scope, so the base grant stays minimal
+(`gmail` → gmail.readonly, `drive` → drive.metadata.readonly). A source can be
+added to a connected account later with incremental consent
+(`include_granted_scopes`); the new refresh token then covers both.
+
+The provider-neutral pieces (PKCE, ID-token decoding, the loopback receiver,
+error types) live in `oauth.py` and are re-exported here.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
-import secrets
-import threading
 import time
 import urllib.parse
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from dataclasses import dataclass, field
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from ..http import Transport, urllib_transport
+from .oauth import (
+    AuthRequest,
+    Identity,
+    OAuthError,
+    ReauthRequired,
+    TokenSet,
+    b64url,
+    check_id_token_basics,
+    decode_jwt_claims,
+    error_code,
+    new_state_and_nonce,
+    pkce_pair,
+    run_browser_flow,
+    token_set,
+)
+
+__all__ = [
+    "AUTH_URL", "TOKEN_URL", "REVOKE_URL", "ISSUERS", "GMAIL_READONLY", "DRIVE_METADATA_READONLY",
+    "DEFAULT_SCOPES", "GRANTS", "OAuthError", "ReauthRequired", "ClientConfig", "AuthRequest",
+    "Identity", "TokenSet", "pkce_pair", "scopes_for", "grants_in", "build_auth_request",
+    "decode_jwt_claims", "validate_id_token", "exchange_code", "refresh", "revoke",
+    "finish_authorization", "run_loopback_flow",
+]
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -32,15 +57,31 @@ REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 ISSUERS = {"accounts.google.com", "https://accounts.google.com"}
 
 GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
-DEFAULT_SCOPES: tuple[str, ...] = ("openid", "email", GMAIL_READONLY)
+DRIVE_METADATA_READONLY = "https://www.googleapis.com/auth/drive.metadata.readonly"
+IDENTITY_SCOPES: tuple[str, ...] = ("openid", "email")
+DEFAULT_SCOPES: tuple[str, ...] = (*IDENTITY_SCOPES, GMAIL_READONLY)
 
+# Named grants a user opts into, one per source. Both scopes are Google
+# "restricted" scopes (README §1, §2): verification needed before publishing.
+GRANTS: dict[str, tuple[str, ...]] = {
+    "gmail": (GMAIL_READONLY,),
+    "drive": (DRIVE_METADATA_READONLY,),
+}
+# Scopes that also satisfy a grant (a broader grant made some other way still works).
+_SATISFIES: dict[str, set[str]] = {
+    "gmail": {GMAIL_READONLY, "https://mail.google.com/", "https://www.googleapis.com/auth/gmail.modify"},
+    "drive": {
+        DRIVE_METADATA_READONLY,
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/drive.metadata",
+        "https://www.googleapis.com/auth/drive",
+    },
+}
 
-class OAuthError(Exception):
-    """The provider refused a request or returned something we can't trust."""
-
-
-class ReauthRequired(OAuthError):
-    """The refresh token is revoked or expired; the user must consent again."""
+# Kept for callers of the pre-refactor private names.
+_b64url = b64url
+_token_set = token_set
+_error_code = error_code
 
 
 @dataclass(frozen=True)
@@ -52,43 +93,23 @@ class ClientConfig:
     """
 
     client_id: str
-    client_secret: str = ""
+    client_secret: str = field(default="", repr=False)
 
 
-@dataclass(frozen=True)
-class AuthRequest:
-    url: str
-    state: str
-    nonce: str
-    code_verifier: str
-    redirect_uri: str
-    login_hint: str | None = None
+def scopes_for(grants: Iterable[str]) -> tuple[str, ...]:
+    """Identity scopes plus the scopes for each named grant, e.g. ("gmail", "drive")."""
+    out = list(IDENTITY_SCOPES)
+    for g in grants:
+        if g not in GRANTS:
+            raise ValueError(f"unknown grant {g!r}; choose from {', '.join(GRANTS)}")
+        out += [s for s in GRANTS[g] if s not in out]
+    return tuple(out)
 
 
-@dataclass(frozen=True)
-class Identity:
-    email: str
-    sub: str  # stable Google account ID; survives email changes
-
-
-@dataclass
-class TokenSet:
-    access_token: str
-    expires_at: float
-    refresh_token: str | None = None
-    scopes: list[str] = field(default_factory=list)
-    id_token: str | None = None
-
-
-def _b64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def pkce_pair() -> tuple[str, str]:
-    """Return (code_verifier, code_challenge) per RFC 7636, method S256."""
-    verifier = _b64url(secrets.token_bytes(32))
-    challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
-    return verifier, challenge
+def grants_in(scopes: Iterable[str]) -> set[str]:
+    """Which named grants a set of granted scopes satisfies."""
+    have = set(scopes)
+    return {g for g, ok in _SATISFIES.items() if have & ok}
 
 
 def build_auth_request(
@@ -96,9 +117,9 @@ def build_auth_request(
     redirect_uri: str,
     scopes: Sequence[str] = DEFAULT_SCOPES,
     login_hint: str | None = None,
+    include_granted_scopes: bool = False,
 ) -> AuthRequest:
-    state = secrets.token_urlsafe(24)
-    nonce = secrets.token_urlsafe(24)
+    state, nonce = new_state_and_nonce()
     verifier, challenge = pkce_pair()
     params = {
         "client_id": client.client_id,
@@ -116,6 +137,9 @@ def build_auth_request(
         # Pre-selects the account; the user can still pick another, so we
         # verify the ID token email afterwards.
         params["login_hint"] = login_hint
+    if include_granted_scopes:
+        # Incremental authorization: the new tokens also cover earlier grants.
+        params["include_granted_scopes"] = "true"
     return AuthRequest(
         url=f"{AUTH_URL}?{urllib.parse.urlencode(params)}",
         state=state,
@@ -124,15 +148,6 @@ def build_auth_request(
         redirect_uri=redirect_uri,
         login_hint=login_hint,
     )
-
-
-def decode_jwt_claims(token: str) -> dict:
-    try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload))
-    except (IndexError, ValueError) as e:
-        raise OAuthError("malformed ID token") from e
 
 
 def validate_id_token(
@@ -144,41 +159,13 @@ def validate_id_token(
     place of signature verification for tokens obtained this way. Do not use
     this for ID tokens that arrive by any other channel.
     """
-    now = time.time() if now is None else now
     c = decode_jwt_claims(id_token)
     if c.get("iss") not in ISSUERS:
         raise OAuthError("ID token issuer is not Google")
-    aud = c.get("aud")
-    if aud != client_id and not (isinstance(aud, list) and client_id in aud):
-        raise OAuthError("ID token audience does not match this client")
-    if float(c.get("exp", 0)) < now - 60:
-        raise OAuthError("ID token expired")
-    if c.get("nonce") != nonce:
-        raise OAuthError("ID token nonce mismatch")
+    check_id_token_basics(c, client_id, nonce, now)
     if not c.get("email") or c.get("email_verified") is not True:
         raise OAuthError("ID token has no verified email")
-    if not c.get("sub"):
-        raise OAuthError("ID token has no subject")
     return Identity(email=c["email"].lower(), sub=str(c["sub"]))
-
-
-def _token_set(body: dict, now: float) -> TokenSet:
-    if "access_token" not in body:
-        raise OAuthError("token response missing access_token")
-    return TokenSet(
-        access_token=body["access_token"],
-        expires_at=now + int(body.get("expires_in", 3600)),
-        refresh_token=body.get("refresh_token"),
-        scopes=body.get("scope", "").split(),
-        id_token=body.get("id_token"),
-    )
-
-
-def _error_code(resp) -> str:
-    try:
-        return str(resp.json().get("error", ""))
-    except ValueError:
-        return ""
 
 
 def exchange_code(
@@ -195,8 +182,8 @@ def exchange_code(
         form["client_secret"] = client.client_secret
     resp = http("POST", TOKEN_URL, form=form)
     if not resp.ok:
-        raise OAuthError(f"code exchange failed: HTTP {resp.status} {_error_code(resp)}")
-    return _token_set(resp.json(), time.time())
+        raise OAuthError(f"code exchange failed: HTTP {resp.status} {error_code(resp)}")
+    return token_set(resp.json(), time.time())
 
 
 def refresh(
@@ -211,11 +198,11 @@ def refresh(
         form["client_secret"] = client.client_secret
     resp = http("POST", TOKEN_URL, form=form)
     if not resp.ok:
-        err = _error_code(resp)
+        err = error_code(resp)
         if err == "invalid_grant":
             raise ReauthRequired("refresh token revoked or expired; reconnect the account")
         raise OAuthError(f"token refresh failed: HTTP {resp.status} {err}")
-    return _token_set(resp.json(), time.time())
+    return token_set(resp.json(), time.time())
 
 
 def revoke(token: str, http: Transport = urllib_transport) -> bool:
@@ -229,13 +216,20 @@ def finish_authorization(
     code: str,
     expected_email: str | None = None,
     http: Transport = urllib_transport,
+    expected_sub: str | None = None,
 ) -> tuple[Identity, TokenSet]:
-    """Exchange the code, validate identity, and enforce the expected mailbox."""
+    """Exchange the code, validate identity, and enforce the expected mailbox.
+
+    `expected_sub` is set when adding a grant to an already-connected account:
+    a token for any other Google account is revoked and refused.
+    """
     tokens = exchange_code(client, req, code, http)
     if not tokens.id_token:
         raise OAuthError("no ID token returned; is the 'openid' scope requested?")
     identity = validate_id_token(tokens.id_token, client.client_id, req.nonce)
-    if expected_email and identity.email != expected_email.lower():
+    wrong_email = expected_email and identity.email != expected_email.lower()
+    wrong_sub = expected_sub and identity.sub != expected_sub
+    if wrong_email or wrong_sub:
         revoke(tokens.refresh_token or tokens.access_token, http)
         raise OAuthError(
             f"signed in as a different account than requested ({identity.email}); "
@@ -254,45 +248,17 @@ def run_loopback_flow(
     open_browser: Callable[[str], object] = webbrowser.open,
     http: Transport = urllib_transport,
     timeout: float = 300,
+    include_granted_scopes: bool = False,
+    expected_sub: str | None = None,
 ) -> tuple[Identity, TokenSet]:
     """Run the full consent flow in the user's browser and return identity + tokens."""
-    result: dict[str, str] = {}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
-            if "code" not in q and "error" not in q:
-                self.send_response(404)
-                self.end_headers()
-                return
-            result.update(q)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(
-                b"<!doctype html><title>exposure-graph</title>"
-                b"<p>Done. You can close this tab and return to the terminal.</p>"
-            )
-
-        def log_message(self, *args):  # keep codes out of logs
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    server.timeout = 0.5
-    redirect_uri = f"http://127.0.0.1:{server.server_port}"
-    req = build_auth_request(client, redirect_uri, scopes, login_hint or expected_email)
-    try:
-        threading.Thread(target=open_browser, args=(req.url,), daemon=True).start()
-        deadline = time.monotonic() + timeout
-        while not result and time.monotonic() < deadline:
-            server.handle_request()
-    finally:
-        server.server_close()
-
-    if not result:
-        raise OAuthError("timed out waiting for the browser consent")
-    if "error" in result:
-        raise OAuthError(f"consent was not granted: {result['error']}")
-    if not secrets.compare_digest(result.get("state", ""), req.state):
-        raise OAuthError("state mismatch; possible CSRF, aborting")
-    return finish_authorization(client, req, result["code"], expected_email, http)
+    return run_browser_flow(
+        build_request=lambda redirect_uri: build_auth_request(
+            client, redirect_uri, scopes, login_hint or expected_email, include_granted_scopes
+        ),
+        finish=lambda req, code: finish_authorization(
+            client, req, code, expected_email, http, expected_sub
+        ),
+        open_browser=open_browser,
+        timeout=timeout,
+    )
