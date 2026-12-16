@@ -52,6 +52,9 @@ def test_profile_show_list_and_diff(profiles, capsys):
     assert cli.main(["profile", "show", "old", "--section", "findings"]) == 0
     assert len(json.loads(capsys.readouterr().out)) == 2
 
+    assert cli.main(["profile", "show", "--section", "top_fixes"]) == 0  # as in the README
+    assert json.loads(capsys.readouterr().out) == summary["top_fixes"]
+
     assert cli.main(["profile", "list"]) == 0
     lines = capsys.readouterr().out.strip().splitlines()
     assert [line.split("\t")[0] for line in lines] == ["new", "old"]

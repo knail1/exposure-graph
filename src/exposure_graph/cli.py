@@ -41,7 +41,9 @@ from .store import ProfileStore, StoreError
 LOCAL_SOURCES = ("macos", "chrome", "icloud")
 ACCOUNT_SOURCES = ("gmail", "gdrive", "onedrive")
 ALL_SOURCES = LOCAL_SOURCES + ACCOUNT_SOURCES
-PROFILE_SECTIONS = ("summary", "findings", "attack_paths", "key_assets", "sources", "graph", "all")
+PROFILE_SECTIONS = (
+    "summary", "top_fixes", "findings", "attack_paths", "key_assets", "sources", "graph", "all",
+)
 
 
 # --- configuration --------------------------------------------------------
