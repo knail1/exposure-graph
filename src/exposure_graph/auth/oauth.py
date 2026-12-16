@@ -32,6 +32,10 @@ class ReauthRequired(OAuthError):
     """The refresh token is revoked or expired; the user must consent again."""
 
 
+class ConsentCancelled(OAuthError):
+    """The caller stopped waiting for the browser consent before an answer came back."""
+
+
 @dataclass(frozen=True)
 class AuthRequest:
     url: str
@@ -155,9 +159,15 @@ class LoopbackReceiver:
         self._server.timeout = 0.5
         self.redirect_uri = f"http://{redirect_host or bind_host}:{self._server.server_port}"
 
-    def wait(self, timeout: float) -> dict[str, str]:
+    def wait(self, timeout: float, cancelled: Callable[[], bool] | None = None) -> dict[str, str]:
+        """The redirect's query, or {} after `timeout` seconds or once `cancelled()` is true.
+
+        `cancelled` is checked between polls, so about twice a second.
+        """
         deadline = time.monotonic() + timeout
         while not self.result and time.monotonic() < deadline:
+            if cancelled is not None and cancelled():
+                break
             self._server.handle_request()
         return dict(self.result)
 
@@ -177,13 +187,20 @@ def run_browser_flow(
     open_browser: Callable[[str], object] = webbrowser.open,
     timeout: float = 300,
     redirect_host: str | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> T:
-    """Open the consent page, wait for the redirect, check `state`, then finish the exchange."""
+    """Open the consent page, wait for the redirect, check `state`, then finish the exchange.
+
+    Once `cancelled()` is true the wait ends with ConsentCancelled, and the loopback port closes. An
+    answer that has already come back is still finished.
+    """
     with LoopbackReceiver(redirect_host=redirect_host) as rx:
         req = build_request(rx.redirect_uri)
         threading.Thread(target=open_browser, args=(req.url,), daemon=True).start()
-        result = rx.wait(timeout)
+        result = rx.wait(timeout, cancelled)
     if not result:
+        if cancelled is not None and cancelled():
+            raise ConsentCancelled("the browser consent was cancelled")
         raise OAuthError("timed out waiting for the browser consent")
     if "error" in result:
         raise OAuthError(f"consent was not granted: {result['error']}")

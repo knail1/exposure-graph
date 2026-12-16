@@ -18,6 +18,8 @@ exception type, because exception text can carry tokens, paths or addresses
 happen in the request, but never while a job they would race with is running.
 When the server stops, `stop_jobs` has a running scan unwind at its next
 progress report, so it removes its temporary files (see JobCancelled).
+`cancel_job` does the same for one job on request, and also ends an account
+connection's wait for the browser; the job then ends in state "cancelled".
 
 History is per source: a scan carries first_seen forward from the last scan
 in which each source ran (ScanHistory), and comparisons leave out sources
@@ -34,6 +36,7 @@ sentence that is safe to show.
 from __future__ import annotations
 
 import json
+import functools
 import math
 import os
 import re
@@ -50,6 +53,7 @@ from .. import cli
 from .. import scan as scan_mod
 from ..auth import connect, google, microsoft
 from ..auth.accounts import Account
+from ..auth.oauth import ConsentCancelled
 from ..model import ScanContext, SourceStatus
 from ..report.diff import diff_profiles
 from ..store import StoreError
@@ -85,6 +89,11 @@ NO_SECRET = ("GOOGLE_CLIENT_SECRET is not set. Google needs the \"Desktop app\" 
              "(docs/specs/backend.md, section 4).")
 RUNNING = {"scan": "the running scan", "account": "the account connection in progress"}
 STOPPING = "exposure-graph ui is stopping. Start it again to run another job."
+CANCELLED = {
+    "scan": "Cancelled before the scan finished, so nothing was saved.",
+    "account": "Cancelled while waiting for the browser, so nothing was stored. If the consent page is still "
+               "open, close it.",
+}
 # cli.FULL_DISK_ACCESS_HINT ends "then run the scan again", which isn't enough here: macOS gives the
 # permission only to programs started after the terminal app is reopened, so this server must be started
 # again from the new terminal window (with a new link, and the OAuth client variables set again).
@@ -154,7 +163,8 @@ class Conflict(ApiError):
 
 
 class JobCancelled(BaseException):
-    """Raised in a scan's thread, at its next progress report, once the server is stopping.
+    """Raised in a scan's thread, at its next progress report, once the server is stopping or the job
+    was cancelled.
 
     The scan then unwinds through its `finally` blocks, which remove the temporary copies it made
     (Chrome's Cookies and Login Data, TCC.db), instead of being frozen mid-way in its daemon thread
@@ -275,7 +285,7 @@ class Job:
     id: str
     kind: str  # "scan" | "account"
     started_at: float
-    state: str = "running"  # "running" | "done" | "error"
+    state: str = "running"  # "running" | "done" | "error" | "cancelled"
     finished_at: float | None = None
     events: list[dict] = field(default_factory=list)  # the newest MAX_EVENTS, never mutated once appended
     event_count: int = 0  # events ever added; each event's `seq` is its 0-based position among them
@@ -284,6 +294,7 @@ class Job:
     saved: bool | None = None
     hints: list[str] = field(default_factory=list)
     finished: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+    cancel: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         return {
@@ -297,6 +308,7 @@ class Job:
             "scan_id": self.scan_id,
             "saved": self.saved,
             "hints": list(self.hints),
+            "cancel_requested": self.cancel.is_set(),
         }
 
 
@@ -705,6 +717,22 @@ class _Service:
                 raise NotFound("There is no job with that id.")
             return {"job": job.to_dict()}
 
+    def cancel_job(self, job_id: str) -> dict:
+        """Ask a running job to stop; it ends in state "cancelled" once it has.
+
+        A scan stops at its next progress report, unwinding like a stopping server's (JobCancelled), and
+        isn't saved. An account connection stops waiting for the browser within a second; a consent that
+        has already come back still finishes. Returns the job, still running, with cancel_requested set.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise NotFound("There is no job with that id.")
+            if job.state != "running":
+                raise Conflict("That job has already finished.")
+            job.cancel.set()
+            return {"job": job.to_dict()}
+
     def start_scan(self, body: dict) -> dict:
         request = parse_scan_request(body)
         return {"job": self._start_job("scan", lambda job: self._run_scan(job, request))}
@@ -729,7 +757,7 @@ class _Service:
 
     def _progress(self, job: Job) -> Callable:
         def report(event) -> None:
-            if self._stopping:
+            if self._stopping or job.cancel.is_set():
                 raise JobCancelled
             self._add_event(job, event.source, event.stage, event.counts)
 
@@ -775,7 +803,10 @@ class _Service:
         try:
             message = work(job)
         except JobCancelled:
-            self._finish(job, "error", "Stopped: the server was shut down before the scan finished.")
+            if job.cancel.is_set():
+                self._finish(job, "cancelled", CANCELLED[job.kind])
+            else:
+                self._finish(job, "error", "Stopped: the server was shut down before the scan finished.")
         except JobFailed as e:
             self._finish(job, "error", e.message)
         except Exception as e:  # noqa: BLE001 - a job reports its failure; the server keeps going
@@ -897,6 +928,13 @@ class RealService(_Service):
             raise BadRequest(NO_SECRET)
         return client
 
+    def _flows(self, job: Job) -> tuple[Callable, Callable]:
+        """The Google and Microsoft consent flows for a job: they stop waiting for the browser once the
+        job is cancelled (cancel_job)."""
+        cancelled = job.cancel.is_set
+        return (functools.partial(self._google_flow or google.run_loopback_flow, cancelled=cancelled),
+                functools.partial(self._microsoft_flow or microsoft.run_loopback_flow, cancelled=cancelled))
+
     def add_account(self, body: dict) -> dict:
         provider = parse_provider(body.get("provider", "google"))
         email = parse_email(body.get("email"))
@@ -905,13 +943,16 @@ class RealService(_Service):
 
         def work(job: Job) -> str:
             self._add_event(job, provider, "waiting_for_consent")
+            google_flow, microsoft_flow = self._flows(job)
             try:
                 account = connect.add_account(
                     self._accounts, provider, email, grants,
                     google_client=client if provider == "google" else None,
                     microsoft_client=client if provider == "microsoft" else None,
-                    google_flow=self._google_flow, microsoft_flow=self._microsoft_flow, clock=self._clock,
+                    google_flow=google_flow, microsoft_flow=microsoft_flow, clock=self._clock,
                 )
+            except ConsentCancelled:
+                raise JobCancelled from None
             except google.OAuthError as e:  # also Microsoft's: one class in auth/oauth.py
                 raise JobFailed(sign_in_failure(provider, e, email)) from None
             self._add_event(job, provider, "connected")
@@ -938,9 +979,12 @@ class RealService(_Service):
 
         def work(job: Job) -> str:
             self._add_event(job, "google", "waiting_for_consent")
+            google_flow, _ = self._flows(job)
             try:
                 updated, granted = connect.add_grant(self._accounts, account, grant, google_client=client,
-                                                     flow=self._google_flow)
+                                                     flow=google_flow)
+            except ConsentCancelled:
+                raise JobCancelled from None
             except google.OAuthError as e:
                 raise JobFailed(sign_in_failure("google", e, account.email)) from None
             if not granted:

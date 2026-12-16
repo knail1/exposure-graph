@@ -1,9 +1,10 @@
+import threading
 import time
 import urllib.request
 
 import pytest
 
-from exposure_graph.auth import google, microsoft
+from exposure_graph.auth import google, microsoft, oauth
 from exposure_graph.auth.accounts import (
     Account, AccountStore, GoogleCredentials, MemoryBackend, MicrosoftCredentials, credentials_for,
 )
@@ -106,6 +107,15 @@ def test_loopback_flow_uses_registered_localhost_redirect():
         MS_CLIENT, expected_email="carol@example.com", open_browser=fake_browser, http=http, timeout=10)
     assert captured["redirect_uri"].startswith("http://localhost:")
     assert ident.sub == "ms-sub-1"
+
+
+def test_loopback_flow_can_be_cancelled():
+    cancel = threading.Event()
+    started = time.monotonic()
+    with pytest.raises(oauth.ConsentCancelled):
+        microsoft.run_loopback_flow(MS_CLIENT, open_browser=lambda url: cancel.set(), http=FakeHttp(),
+                                    timeout=30, cancelled=cancel.is_set)
+    assert time.monotonic() - started < 5
 
 
 def test_microsoft_credentials_store_rotated_refresh_tokens(tmp_path):

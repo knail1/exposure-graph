@@ -1042,6 +1042,14 @@ ol.chain .verb::after {
   color: var(--danger);
 }
 
+.job-cancelled {
+  color: var(--muted);
+}
+
+.job-actions {
+  margin: 4px 0 8px;
+}
+
 .consent {
   font-weight: 700;
   font-size: 1.05rem;

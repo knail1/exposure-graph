@@ -166,9 +166,11 @@ class FakeFlow:
         self.error = None
         self.gate = None
         self.calls = []
+        self.cancelled = []  # the `cancelled` check each call was given (see RealService._flows)
 
-    def __call__(self, client, **kwargs):
+    def __call__(self, client, cancelled=None, **kwargs):
         self.calls.append((client, kwargs))
+        self.cancelled.append(cancelled)
         if self.gate is not None:
             assert self.gate.wait(10)
         if self.error is not None:
@@ -730,6 +732,117 @@ def test_one_job_at_a_time(serve, real):
     finally:
         real.google_flow.gate.set()
     assert client.wait(connecting.json()["job"]["id"])["state"] == "done"
+
+
+# --- cancelling jobs ------------------------------------------------------------------
+
+
+def test_a_running_scan_can_be_cancelled_and_nothing_is_saved(serve, real):
+    client = serve(real.service)
+    real.gate = threading.Event()
+    job_id = client.post("/api/scans", {"sources": ["macos", "chrome"]}).json()["job"]["id"]
+    try:
+        reply = client.post(f"/api/jobs/{job_id}/cancel")
+        assert reply.status == 202
+        job = reply.json()["job"]
+        assert job["id"] == job_id and job["state"] == "running" and job["cancel_requested"] is True
+    finally:
+        real.gate.set()
+    job = client.wait(job_id)
+    assert job["state"] == "cancelled" and job["message"] == service_mod.CANCELLED["scan"]
+    assert job["scan_id"] is None and job["finished_at"] is not None and job["cancel_requested"] is True
+    assert real.profiles.list() == [] and client.get("/api/state").json()["scans"] == []
+    assert client.get("/api/state").json()["job"]["state"] == "cancelled"
+    # Nothing is left blocked: the next scan runs and is saved.
+    job = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
+    assert job["state"] == "done" and job["cancel_requested"] is False and len(real.profiles.list()) == 1
+
+
+def test_a_demo_scan_can_be_cancelled(serve):
+    service = DemoService(delay=0.2)
+    client = serve(service)
+    before = len(client.get("/api/state").json()["scans"])
+    job_id = client.post("/api/scans", {}).json()["job"]["id"]
+    assert client.post(f"/api/jobs/{job_id}/cancel").status == 202
+    job = client.wait(job_id)
+    assert job["state"] == "cancelled"
+    assert len(client.get("/api/state").json()["scans"]) == before
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_a_consent_wait_can_be_cancelled_and_stores_nothing(serve, real, provider):
+    """The real loopback flow, with a consent page that never answers (Google's "Access blocked" page,
+    say): cancelling ends the wait within a second instead of after its timeout."""
+    client = serve(real.service)
+    email = "alice@example.com" if provider == "google" else "carol@example.com"
+    flow = loopback(answer="nothing", timeout=30, provider=provider)
+    setattr(real.service, f"_{provider}_flow", flow)
+    job_id = client.post("/api/accounts", {"provider": provider, "email": email}).json()["job"]["id"]
+    begun = time.monotonic()
+    assert client.post(f"/api/jobs/{job_id}/cancel").status == 202
+    job = client.wait(job_id, timeout=10)
+    assert time.monotonic() - begun < 5
+    assert job["state"] == "cancelled" and job["message"] == service_mod.CANCELLED["account"]
+    assert [e["stage"] for e in job["events"]] == ["waiting_for_consent"]
+    assert real.accounts.list() == [] and flow.http.calls == []  # no code was exchanged
+
+    # The next connection runs, and its flow was given a cancel check that isn't set.
+    setattr(real.service, f"_{provider}_flow", getattr(real, f"{provider}_flow"))
+    again = client.post("/api/accounts", {"provider": provider, "email": email})
+    job = client.wait(again.json()["job"]["id"])
+    assert job["state"] == "done"
+    check = getattr(real, f"{provider}_flow").cancelled[-1]
+    assert callable(check) and check() is False
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_a_cancel_after_the_wait_has_begun_ends_it_within_a_second(serve, real, provider):
+    """The usual case: the consent page has been open a while when the person gives up."""
+    client = serve(real.service)
+    email = "alice@example.com" if provider == "google" else "carol@example.com"
+    setattr(real.service, f"_{provider}_flow", loopback(answer="nothing", timeout=10, provider=provider))
+    job_id = client.post("/api/accounts", {"provider": provider, "email": email}).json()["job"]["id"]
+    time.sleep(1.0)  # the receiver is polling by now
+    begun = time.monotonic()
+    assert client.post(f"/api/jobs/{job_id}/cancel").status == 202
+    job = client.wait(job_id, timeout=15)
+    assert job["state"] == "cancelled" and time.monotonic() - begun < 2
+    assert real.accounts.list() == []
+
+
+def test_a_grant_consent_can_be_cancelled_and_the_account_keeps_its_access(serve, real):
+    gmail_only = list(google.scopes_for(["gmail"]))
+    real.accounts.add(Account("google", "alice@example.com", "sub-alice", gmail_only, 1.0), "refresh-old")
+    client = serve(real.service)
+    real.service._google_flow = loopback(answer="nothing", timeout=30)
+    reply = client.post("/api/accounts/grant", {"email": "alice@example.com", "grant": "drive"})
+    job_id = reply.json()["job"]["id"]
+    assert client.post(f"/api/jobs/{job_id}/cancel").status == 202
+    job = client.wait(job_id, timeout=10)
+    assert job["state"] == "cancelled"
+    (account,) = real.accounts.list()
+    assert account.scopes == gmail_only and real.accounts.refresh_token(account) == "refresh-old"
+
+
+def test_cancel_requests_are_checked(serve, real):
+    client = serve(real.service)
+    job = client.wait(client.post("/api/scans", {"sources": ["macos"]}).json()["job"]["id"])
+    assert job["state"] == "done" and job["cancel_requested"] is False
+    path = f"/api/jobs/{job['id']}/cancel"
+    finished = client.post(path)
+    assert finished.status == 409 and finished.error == "That job has already finished."
+    assert client.post("/api/jobs/no-such-job/cancel").status == 404
+    assert client.post("/api/jobs/../cancel").status == 404
+    assert client.post(f"/api/jobs/{job['id']}/stop").status == 404
+    assert client.post(f"/api/jobs/{job['id']}/cancel/more").status == 404
+    refused = client.get(path)
+    assert refused.status == 405 and refused.headers["allow"] == "POST"
+    assert client.post(path, token=False).status == 401
+    # A JSON body ({}) is still required, as for every POST.
+    assert client.request("POST", path).status == 415
+    assert client.request("POST", path, headers={"Content-Type": "application/json"}).status == 400  # empty
+    assert client.post(path, b"{}", content_type="text/plain").status == 415
+    assert client.get(f"/api/jobs/{job['id']}").json()["job"]["state"] == "done"  # unchanged
 
 
 # --- real mode: accounts --------------------------------------------------------------

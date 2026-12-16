@@ -1,11 +1,13 @@
 import base64
 import hashlib
+import threading
 import time
+import urllib.error
 import urllib.request
 
 import pytest
 
-from exposure_graph.auth import google
+from exposure_graph.auth import google, oauth
 from fixtures.fake_google import (
     CLIENT_ID, USER_EMAIL, USER_SUB, FakeHttp, json_response, make_id_token, query,
 )
@@ -114,3 +116,53 @@ def test_loopback_flow_rejects_bad_state():
 
     with pytest.raises(google.OAuthError, match="state mismatch"):
         google.run_loopback_flow(CLIENT, open_browser=fake_browser, http=FakeHttp(), timeout=10)
+
+
+def test_loopback_flow_stops_waiting_once_cancelled_and_closes_its_port():
+    seen, cancel = {}, threading.Event()
+
+    def fake_browser(url):  # the consent page never answers (an error page, a closed tab): give up
+        seen.update(query(url))
+        cancel.set()
+
+    started = time.monotonic()
+    with pytest.raises(oauth.ConsentCancelled):
+        google.run_loopback_flow(CLIENT, open_browser=fake_browser, http=FakeHttp(), timeout=30,
+                                 cancelled=cancel.is_set)
+    assert time.monotonic() - started < 5
+    with pytest.raises(urllib.error.URLError):  # a late answer finds nothing listening
+        urllib.request.urlopen(f"{seen['redirect_uri']}/?code=late&state={seen['state']}", timeout=2)
+
+
+def test_a_cancel_while_the_receiver_is_polling_ends_the_wait():
+    opened, cancel = threading.Event(), threading.Event()
+
+    def give_up_later():  # the person looks at the consent page for a while, then cancels
+        assert opened.wait(5)
+        time.sleep(0.8)
+        cancel.set()
+
+    threading.Thread(target=give_up_later, daemon=True).start()
+    started = time.monotonic()
+    with pytest.raises(oauth.ConsentCancelled):
+        google.run_loopback_flow(CLIENT, open_browser=lambda url: opened.set(), http=FakeHttp(), timeout=10,
+                                 cancelled=cancel.is_set)
+    assert 0.7 < time.monotonic() - started < 3
+
+
+def test_a_cancel_after_the_answer_came_back_still_finishes():
+    captured, cancel = {}, threading.Event()
+
+    def fake_browser(url):
+        captured.update(query(url))
+        urllib.request.urlopen(f"{captured['redirect_uri']}/?code=code-xyz&state={captured['state']}",
+                               timeout=5).read()
+
+    def token_handler(method, url, form, headers):
+        cancel.set()  # cancelled while the code is being exchanged: too late, the consent is given
+        return _token_ok(captured["nonce"])
+
+    http = FakeHttp().route(google.TOKEN_URL, token_handler)
+    ident, tokens = google.run_loopback_flow(CLIENT, expected_email=USER_EMAIL, open_browser=fake_browser,
+                                             http=http, timeout=10, cancelled=cancel.is_set)
+    assert ident.email == USER_EMAIL and tokens.refresh_token == "rt-1"

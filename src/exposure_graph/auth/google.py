@@ -250,8 +250,12 @@ def run_loopback_flow(
     timeout: float = 300,
     include_granted_scopes: bool = False,
     expected_sub: str | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> tuple[Identity, TokenSet]:
-    """Run the full consent flow in the user's browser and return identity + tokens."""
+    """Run the full consent flow in the user's browser and return identity + tokens.
+
+    `cancelled` ends the wait for the browser early (oauth.ConsentCancelled).
+    """
     return run_browser_flow(
         build_request=lambda redirect_uri: build_auth_request(
             client, redirect_uri, scopes, login_hint or expected_email, include_granted_scopes
@@ -261,4 +265,5 @@ def run_loopback_flow(
         ),
         open_browser=open_browser,
         timeout=timeout,
+        cancelled=cancelled,
     )

@@ -228,9 +228,17 @@ class _Handler(BaseHTTPRequestHandler):
             params = _diff_params(query)
             self._send_json(200, service.diff(params.get("from"), params.get("to")))
         elif path.startswith("/api/jobs/"):
-            job_id = _ident(path[len("/api/jobs/"):], "There is no job with that id.")
-            self._allow("GET")
-            self._send_json(200, service.get_job(job_id))
+            job_id, _, action = path[len("/api/jobs/"):].partition("/")
+            job_id = _ident(job_id, "There is no job with that id.")
+            if action == "cancel":
+                self._allow("POST")
+                self._json_body()  # {} (checked like every POST body, though nothing in it is used)
+                self._send_json(202, service.cancel_job(job_id))
+            elif action:
+                raise NotFound("There is no such API endpoint.")
+            else:
+                self._allow("GET")
+                self._send_json(200, service.get_job(job_id))
         elif path in ("/api/accounts", "/api/accounts/grant", "/api/accounts/remove", "/api/open"):
             self._allow("POST")
             body = self._json_body()

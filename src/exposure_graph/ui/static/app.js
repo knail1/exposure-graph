@@ -53,7 +53,7 @@
     ok: "OK", partial: "Partial", skipped: "Skipped", permission_denied: "Permission denied",
     reauth_required: "Reconnect needed", error: "Error",
   };
-  const JOB_STATE_TEXT = {running: "Running", done: "Done", error: "Failed"};
+  const JOB_STATE_TEXT = {running: "Running", done: "Done", error: "Failed", cancelled: "Cancelled"};
   // graph/paths.py VERB: how one attack-path step leads to the next.
   const VERB = {
     recovers: "can reset the password of",
@@ -111,6 +111,7 @@
     accountForm: {provider: "google", email: "", grants: new Set(["gmail"])},
     accountNotice: "",
     busy: null, // what a synchronous change (removing an account) is doing, while it runs
+    cancelling: null, // the id of the job a cancel request is on its way for
     newScan: null, // a scan that finished in the background while another was on screen
     focusView: false,
   };
@@ -740,7 +741,16 @@
   // Take the latest job the server reported: poll while it runs, act once when it ends.
   function syncJob(job) {
     const wasRunning = jobRunning();
+    const prev = state.job;
     state.job = isObj(job) && isStr(job.id) ? job : null;
+    // The server never takes back a cancel it accepted, so an answer from before the cancel that
+    // arrives after it mustn't turn the Cancel button (and the header) back on.
+    if (state.job && prev && prev.id === state.job.id && prev.cancel_requested === true) {
+      state.job.cancel_requested = true;
+    }
+    // Keep the state snapshot's job in step with this one, so a quiet catch-up (on focus) that finds
+    // nothing new doesn't redraw the view, and the Cancel button with it, under a click.
+    if (state.app) state.app.job = state.job;
     const running = jobRunning();
     if (running) {
       state.watched.add(state.job.id);
@@ -859,6 +869,10 @@
     const panel = {kind, jobId: null, lastSeq: -1, stick: true};
     panel.title = h("h2", {id: titleId}, kind === "scan" ? "Scan progress" : "Account connection");
     panel.status = h("div", {class: "job-status"});
+    // Built once and kept, not rebuilt with the status on every poll, so a click can't fall between two.
+    panel.cancel = button(kind === "scan" ? "Cancel scan" : "Cancel sign-in", () => cancelJob(panel.kind),
+      {class: "btn-small"});
+    panel.actions = h("p", {class: "job-actions"}, panel.cancel);
     panel.result = h("div", {class: "job-result"});
     panel.empty = h("li", {class: "muted"}, "No events yet.");
     panel.log = h("ol", {
@@ -870,7 +884,7 @@
       panel.stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
     });
     panel.root = h("section", {class: "card job-panel", "aria-labelledby": titleId},
-      panel.title, panel.status, panel.result, h("h3", null, "Events"), panel.log);
+      panel.title, panel.status, panel.actions, panel.result, h("h3", null, "Events"), panel.log);
     jobPanels.push(panel);
     updateJobPanel(panel);
     requestAnimationFrame(() => {
@@ -881,6 +895,31 @@
 
   function updateJobPanels() {
     for (const panel of jobPanels) updateJobPanel(panel);
+  }
+
+  // Ask the server to stop the running job of this kind. It keeps running until it has stopped (a scan
+  // at its next progress report), and polling then shows it ending as "Cancelled".
+  async function cancelJob(kind) {
+    const job = state.job;
+    if (!job || job.kind !== kind || job.state !== "running" || job.cancel_requested === true) return;
+    if (state.cancelling === job.id) return;
+    state.cancelling = job.id;
+    updateJobPanels();
+    const tag = `cancel:${kind}`;
+    try {
+      const data = await change("POST", `/api/jobs/${encodeURIComponent(job.id)}/cancel`, {}, tag);
+      if (isObj(data.job) && state.job && data.job.id === state.job.id && state.job.state === "running") {
+        syncJob(data.job);
+      }
+    } catch (err) {
+      // 409: it finished first. The panel shows how it ended, so that isn't an error worth a banner.
+      if (err && err.status === 409) clearErrorTag(tag);
+      else throw err;
+    } finally {
+      if (state.cancelling === job.id) state.cancelling = null;
+      updateJobPanels();
+      renderJobIndicator();
+    }
   }
 
   function updateJobPanel(panel) {
@@ -917,6 +956,12 @@
             updateJobPanels();
           }, {class: "btn-small"}))
         : null);
+
+    const cancelling = running && (job.cancel_requested === true || state.cancelling === job.id);
+    panel.actions.hidden = !running;
+    panel.cancel.disabled = cancelling;
+    panel.cancel.textContent = cancelling ? "Cancelling\u2026"
+      : panel.kind === "scan" ? "Cancel scan" : "Cancel sign-in";
 
     const result = [];
     if (job.message) {
@@ -986,7 +1031,8 @@
   function renderJobIndicator() {
     const el = $("job-indicator");
     if (jobRunning()) {
-      el.textContent = state.job.kind === "account" ? "Waiting for account consent\u2026" : "Scan running\u2026";
+      el.textContent = state.job.cancel_requested === true ? "Cancelling\u2026"
+        : state.job.kind === "account" ? "Waiting for account consent\u2026" : "Scan running\u2026";
       el.hidden = false;
     } else if (state.busy) {
       el.textContent = state.busy;
