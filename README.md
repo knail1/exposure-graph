@@ -161,7 +161,9 @@ src/exposure_graph/
   model.py          finding and collector-result schema
   scan.py           runs the collectors and builds the profile
   store.py          encrypted scan history (AES-256-GCM, key in the Keychain)
-  cli.py            command line entry point (developer interface; no app UI yet)
+  ui/               local test UI (exposure-graph ui): a 127.0.0.1 server and a static page
+  demo.py           synthetic results for the test UI's demo mode and for tests
+  cli.py            command line entry point (developer interface)
 tests/
   fixtures/         synthetic test data only, never real user data
 .github/
@@ -197,6 +199,22 @@ uv run exposure-graph profile diff               # what changed since the last s
 
 The full profile, with every finding, attack path and the graph, is JSON (`profile show --section all`). [docs/specs/backend.md](docs/specs/backend.md) describes it. Raw Gmail metadata is still available with `scan gmail`.
 
+### Test UI
+
+A local web page for trying the backend: the score, findings, attack paths, the graph, key assets, scan history with comparisons, scans with live progress, and connected accounts. It's for testing, not the product UI (that will be a native macOS app).
+
+```bash
+uv run exposure-graph ui --demo    # synthetic data only: nothing on this Mac or in your accounts is read
+uv run exposure-graph ui           # your real scans and accounts
+```
+
+- It listens on 127.0.0.1 only. `--port` picks the port and `--no-browser` only prints the link.
+- The link carries a random access token, new each time the server starts.
+- Scans started from the page are saved to the same encrypted store as `profile run`, unless you untick "Save the result in the encrypted store".
+- The Accounts tab runs the same browser consent as `accounts add`. Export `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (and `MICROSOFT_CLIENT_ID`) before you start it.
+- Download JSON saves an unencrypted copy of a scan, which "Delete all scans" doesn't remove.
+- Ctrl-C stops the server. A running scan is stopped first, so it removes its temporary files.
+
 ## Roadmap
 
 The full plan, product spec, and checklist are in [todo.md](todo.md).
@@ -208,7 +226,7 @@ The full plan, product spec, and checklist are in [todo.md](todo.md).
 - [x] Chrome collector (cookies, password-check flags, extensions, Safe Browsing level)
 - [x] macOS posture collector
 - [x] Graph model and scoring engine, with attack paths
-- [ ] Exposure profile report with remediation guidance (JSON profile, fixes and deep links done; app UI not started)
+- [ ] Exposure profile report with remediation guidance (JSON profile, fixes, deep links and a local test UI done; app UI not started)
 - [ ] Google OAuth verification and CASA assessment for restricted scopes
 - [ ] Continuous monitoring (re-scan and alert on new exposure)
 
