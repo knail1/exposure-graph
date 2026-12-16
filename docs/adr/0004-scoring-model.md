@@ -1,0 +1,32 @@
+# ADR 0004: Scoring model v1
+
+- Status: accepted (weights provisional)
+- Date: 2026-12-15
+- Code: `src/exposure_graph/graph/scoring.py`, `src/exposure_graph/graph/paths.py`, `src/exposure_graph/report/profile.py`
+
+## Context
+
+todo.md §6 drafted "sensitivity × breadth × exploitability, with compounding along recovery paths" and asked for a 0–100 score where the top-fix list matters more than the number. The README's key claim is that exposure compounds: a mailbox that can reset many accounts is worth far more than any one of them.
+
+## Decision
+
+1. **Finding risk** = sensitivity × breadth weight × exploitability (ADR 0001).
+2. **Asset value** compounds along attack edges:
+   `V(n) = 1 − (1 − own(n)) × Π over edges n→m of (1 − weight × V(m))`.
+   The own value is 0.6 for a mailbox, 0.3 for a third-party account, 0.5 for a device, 0.3 for a browser profile, 0.2 for a credential, and the classifier score for a file. A mailbox that recovers 30 accounts ends up near 1.0. Cycles, such as reused passwords or an identity provider that is also the mailbox, are cut where they close.
+3. **Attack paths** start at footholds: findings an outsider can use. A finding counts as a foothold if its breadth is `people`, `domain`, or `public`, or if it's `local` with exploitability ≥ 0.6, such as an unencrypted disk. Private findings, like sensitive mail in your own mailbox, are impact, not footholds.
+   - A path starts where the outsider stands: at the public link, not the file.
+   - It ends only at real targets (a mailbox, a third-party account, a file, a device), never at a stepping stone such as a saved password.
+   - The search is best-first over the product of edge weights, with at most 7 nodes per path, two paths per foothold, and one per target.
+   - Path risk = foothold likelihood × Π edge weights × V(target).
+4. **Exposure score** (0 means nothing found, 100 means severe; higher is worse):
+   `100 × (1 − Π_findings (1 − 0.35·risk) × Π_paths (1 − 0.25·path risk))`.
+   Per-source scores use the same formula over that source's findings.
+5. **Top fixes** group findings by remediation (action and link). They're ranked by impact, the points the score drops if the whole group is fixed (including the paths it opens), divided by effort cost (low 1, medium 1.5, high 2.5).
+
+## Consequences
+
+- One leaked password that reaches the mailbox outranks the same leak on a dead end. That's the behaviour the README asks for.
+- The score saturates as findings accumulate, which is acceptable: 50 public sensitive files is severe. The fix list stays useful because it's ranked by marginal impact.
+- The weights (α = 0.35, β = 0.25, edge weights, own values) are first guesses. They should be calibrated against labeled synthetic profiles before the beta and revisited with beta data (todo.md §5: finding precision, exposure reduction). Changing them changes scores but not finding ids, so the history stays comparable.
+- A UI that prefers a "safety score" can show 100 − exposure.

@@ -1,12 +1,26 @@
-"""Command line: connect mail accounts and scan them.
+"""Command line: connect accounts, run scans, and read exposure profiles.
 
-    exposure-graph accounts add [--email you@example.com]
-    exposure-graph accounts list
-    exposure-graph accounts remove you@example.com
+    exposure-graph accounts add [--provider google|microsoft] [--email ADDRESS] [--grant gmail|drive ...]
+    exposure-graph accounts grant you@example.com drive
+    exposure-graph accounts list [--json]
+    exposure-graph accounts remove you@example.com [--provider google|microsoft]
     exposure-graph scan gmail (--account you@example.com | --all) [--max N] [--query Q] [--out FILE]
+    exposure-graph profile run [--source macos|chrome|icloud|gmail|gdrive|onedrive ...] [--out FILE]
+    exposure-graph profile show [SCAN_ID] [--section NAME] [--out FILE]
+    exposure-graph profile list
+    exposure-graph profile diff [--from SCAN_ID] [--to SCAN_ID]
+    exposure-graph profile delete (SCAN_ID | --all)
 
-Needs GOOGLE_CLIENT_ID (and GOOGLE_CLIENT_SECRET) for a "Desktop app" OAuth
-client. See docs/specs/email-oauth-connector.md.
+This is the developer interface to the backend: everything it prints is JSON
+or tab-separated text meant for scripts and a future app, not a designed user
+experience. Full profiles hold personal data (file names, addresses); they're
+stored encrypted and written to files only with mode 0600.
+
+OAuth clients come from the environment: GOOGLE_CLIENT_ID and
+GOOGLE_CLIENT_SECRET ("Desktop app" client), MICROSOFT_CLIENT_ID (public
+client), optionally MICROSOFT_TENANT (default "common") and
+MICROSOFT_REDIRECT_HOST (default "localhost"). See
+docs/specs/email-oauth-connector.md and docs/specs/backend.md.
 """
 
 from __future__ import annotations
@@ -16,67 +30,170 @@ import json
 import os
 import sys
 import time
+from typing import Any
 
-from .auth import google
-from .auth.accounts import Account, AccountStore, GoogleCredentials, KeyringBackend
+from .auth import google, microsoft
+from .auth.accounts import Account, AccountStore, GoogleCredentials, KeyringBackend, credentials_for
 from .collectors.gmail import ACCOUNT_SIGNAL_QUERY, GmailClient
+from .model import CollectorResult, ScanContext, SourceStatus
+from .store import ProfileStore, StoreError
+
+LOCAL_SOURCES = ("macos", "chrome", "icloud")
+ACCOUNT_SOURCES = ("gmail", "gdrive", "onedrive")
+ALL_SOURCES = LOCAL_SOURCES + ACCOUNT_SOURCES
+PROFILE_SECTIONS = ("summary", "findings", "attack_paths", "key_assets", "sources", "graph", "all")
 
 
-def _client() -> google.ClientConfig:
+# --- configuration --------------------------------------------------------
+
+
+def _google_client(required: bool = True) -> google.ClientConfig | None:
     cid = os.environ.get("GOOGLE_CLIENT_ID", "")
     if not cid:
-        sys.exit("GOOGLE_CLIENT_ID is not set. See docs/specs/email-oauth-connector.md.")
+        if required:
+            sys.exit("GOOGLE_CLIENT_ID is not set. See docs/specs/email-oauth-connector.md.")
+        return None
     return google.ClientConfig(cid, os.environ.get("GOOGLE_CLIENT_SECRET", ""))
+
+
+def _client() -> google.ClientConfig:  # kept for callers of the original name
+    return _google_client(required=True)
+
+
+def _microsoft_client(required: bool = True) -> microsoft.ClientConfig | None:
+    cid = os.environ.get("MICROSOFT_CLIENT_ID", "")
+    if not cid:
+        if required:
+            sys.exit("MICROSOFT_CLIENT_ID is not set. See docs/specs/backend.md (OneDrive setup).")
+        return None
+    return microsoft.ClientConfig(
+        cid,
+        tenant=os.environ.get("MICROSOFT_TENANT", "common"),
+        redirect_host=os.environ.get("MICROSOFT_REDIRECT_HOST", "localhost"),
+    )
 
 
 def _store() -> AccountStore:
     return AccountStore(KeyringBackend())
 
 
+def _profiles() -> ProfileStore:
+    return ProfileStore(KeyringBackend())
+
+
+def _write_private(path: str, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def _emit(obj: Any, out: str | None = None) -> None:
+    text = json.dumps(obj, indent=2, sort_keys=False)
+    if out:
+        _write_private(out, text + "\n")
+        print(f"Wrote {out} (mode 0600)", file=sys.stderr)
+    else:
+        print(text)
+
+
+# --- accounts -------------------------------------------------------------
+
+
 def cmd_accounts_add(args) -> int:
-    client = _client()
-    print("Opening your browser for Google consent...", file=sys.stderr)
-    identity, tokens = google.run_loopback_flow(
-        client, login_hint=args.email, expected_email=args.email
-    )
+    print("Opening your browser for consent...", file=sys.stderr)
+    if args.provider == "microsoft":
+        client = _microsoft_client()
+        identity, tokens = microsoft.run_loopback_flow(
+            client, login_hint=args.email, expected_email=args.email
+        )
+    else:
+        client = _google_client()
+        identity, tokens = google.run_loopback_flow(
+            client, scopes=google.scopes_for(args.grant or ["gmail"]),
+            login_hint=args.email, expected_email=args.email,
+        )
     _store().add(
-        Account("google", identity.email, identity.sub, tokens.scopes, time.time()),
+        Account(args.provider, identity.email, identity.sub, tokens.scopes, time.time()),
         tokens.refresh_token or "",
     )
     print(f"Connected {identity.email} (scopes: {' '.join(tokens.scopes)})")
     return 0
 
 
+def cmd_accounts_grant(args) -> int:
+    store = _store()
+    account = store.get(args.email, "google")
+    if not account:
+        sys.exit(f"{args.email} is not connected. Run: exposure-graph accounts add --email {args.email}")
+    print("Opening your browser to add access...", file=sys.stderr)
+    identity, tokens = google.run_loopback_flow(
+        _google_client(), scopes=google.scopes_for([args.grant]), login_hint=account.email,
+        expected_email=account.email, include_granted_scopes=True, expected_sub=account.sub,
+    )
+    store.add(Account("google", identity.email, identity.sub, tokens.scopes, account.added_at),
+              tokens.refresh_token or "")
+    if args.grant not in google.grants_in(tokens.scopes):
+        print(f"warning: {args.grant} access was not granted (it may have been unticked on the consent "
+              "screen); the account keeps its other access", file=sys.stderr)
+        return 1
+    print(f"Added {args.grant} access for {identity.email}")
+    return 0
+
+
 def cmd_accounts_list(args) -> int:
     accounts = _store().list()
+    if args.json:
+        _emit([{
+            "provider": a.provider, "email": a.email, "added_at": a.added_at,
+            "grants": sorted(_grants(a)), "scopes": a.scopes,
+        } for a in accounts])
+        return 0
     if not accounts:
         print("No accounts connected. Run: exposure-graph accounts add")
     for a in accounts:
         added = time.strftime("%Y-%m-%d", time.localtime(a.added_at))
-        print(f"{a.provider}\t{a.email}\tadded {added}")
+        print(f"{a.provider}\t{a.email}\t{','.join(sorted(_grants(a))) or '-'}\tadded {added}")
     return 0
+
+
+def _grants(a: Account) -> set[str]:
+    if a.provider == "google":
+        return google.grants_in(a.scopes)
+    if a.provider == "microsoft":
+        files = any(s.split("/")[-1].lower().startswith("files.") for s in a.scopes)
+        return {"onedrive"} if files else set()
+    return set()
 
 
 def cmd_accounts_remove(args) -> int:
     store = _store()
-    account = store.get(args.email)
+    account = store.get(args.email, args.provider)
     if not account:
         sys.exit(f"{args.email} is not connected")
     token = store.remove(account)
+    if account.provider == "microsoft":
+        print(f"Removed {account.email}. Microsoft has no revoke API; remove the app's access at "
+              f"{microsoft.REVOKE_HELP_URL['personal']} (personal) or "
+              f"{microsoft.REVOKE_HELP_URL['work_or_school']} (work or school).")
+        return 0
     revoked = google.revoke(token) if token else False
     print(f"Removed {account.email}" + (" and revoked access" if revoked else
           " (revoke failed or no token; check https://myaccount.google.com/permissions)"))
     return 0
 
 
+# --- raw Gmail metadata (unchanged behaviour) -------------------------------
+
+
 def cmd_scan_gmail(args) -> int:
-    client, store = _client(), _store()
+    client, store = _google_client(), _store()
     if args.all:
         accounts = [a for a in store.list() if a.provider == "google"]
     else:
         a = store.get(args.account)
         if not a:
-            sys.exit(f"{args.account} is not connected. Run: exposure-graph accounts add --email {args.account}")
+            sys.exit(f"{args.account} is not connected. "
+                     f"Run: exposure-graph accounts add --email {args.account}")
         accounts = [a]
     if not accounts:
         sys.exit("No Google accounts connected.")
@@ -106,21 +223,197 @@ def cmd_scan_gmail(args) -> int:
     return 1 if failures else 0
 
 
+# --- profiles ---------------------------------------------------------------
+
+
+class _Unavailable:
+    """Stands in for a source that can't run, so the profile says why instead of omitting it."""
+
+    def __init__(self, name: str, status: SourceStatus, note: str):
+        self.name, self._status, self._note = name, status, note
+
+    def collect(self, ctx: ScanContext) -> CollectorResult:
+        return CollectorResult(self.name, self._status, notes=[self._note])
+
+
+def build_collectors(sources, accounts, store, google_client, microsoft_client, args) -> list:
+    """Instantiate the collectors for the chosen sources and connected accounts."""
+    from .collectors.chrome import ChromeCollector
+    from .collectors.gdrive import GoogleDriveCollector
+    from .collectors.gmail_findings import GmailCollector
+    from .collectors.icloud import ICloudDriveCollector
+    from .collectors.macos import MacOSCollector
+    from .collectors.onedrive import OneDriveCollector
+
+    def creds(account):
+        return credentials_for(account, store, google_client, microsoft_client)
+
+    google_accounts = [a for a in accounts if a.provider == "google"]
+    ms_accounts = [a for a in accounts if a.provider == "microsoft"]
+    collectors: list = []
+    for source in sources:
+        if source == "macos":
+            collectors.append(MacOSCollector())
+        elif source == "chrome":
+            collectors.append(ChromeCollector(check_latest_version=not args.offline))
+        elif source == "icloud":
+            collectors.append(ICloudDriveCollector())
+        elif source in ("gmail", "gdrive"):
+            grant = "gmail" if source == "gmail" else "drive"
+            eligible = [a for a in google_accounts if grant in google.grants_in(a.scopes)]
+            if not eligible:
+                collectors.append(_Unavailable(source, SourceStatus.SKIPPED, (
+                    "No connected Google account has Gmail access. Run: exposure-graph accounts add"
+                    if grant == "gmail" else
+                    "No connected Google account has Drive access. "
+                    "Run: exposure-graph accounts grant <email> drive")))
+            elif google_client is None:
+                note = "GOOGLE_CLIENT_ID is not set, so Google accounts weren't scanned."
+                collectors.append(_Unavailable(source, SourceStatus.SKIPPED, note))
+            elif source == "gmail":
+                collectors.append(GmailCollector([(a, creds(a)) for a in eligible],
+                                                 max_messages=args.max_messages))
+            else:
+                collectors.append(GoogleDriveCollector([(a, creds(a)) for a in eligible]))
+        elif source == "onedrive":
+            if not ms_accounts:
+                collectors.append(_Unavailable(source, SourceStatus.SKIPPED,
+                                               "No Microsoft account connected. "
+                                               "Run: exposure-graph accounts add --provider microsoft"))
+            elif microsoft_client is None:
+                collectors.append(_Unavailable(source, SourceStatus.SKIPPED,
+                                               "MICROSOFT_CLIENT_ID is not set, so OneDrive wasn't scanned."))
+            else:
+                collectors.append(OneDriveCollector([(a, creds(a)) for a in ms_accounts]))
+    return collectors
+
+
+def _progress_printer(event) -> None:
+    print(json.dumps({"source": event.source, "stage": event.stage, **event.counts}), file=sys.stderr)
+
+
+def cmd_profile_run(args) -> int:
+    from .collectors.macos import local_device_id
+    from .scan import scan
+    from .system import subprocess_runner
+
+    sources = args.source or list(ALL_SOURCES)
+    store = _store()
+    collectors = build_collectors(
+        sources, store.list(), store, _google_client(required=False), _microsoft_client(required=False), args
+    )
+    ctx = ScanContext(
+        device_id=local_device_id(subprocess_runner),
+        progress=_progress_printer if args.progress else (lambda event: None),
+        options={"max_messages": args.max_messages, "offline": args.offline},
+    )
+    profile = scan(collectors, ctx, None if args.no_save else _profiles())
+    if args.out:
+        _emit(profile, args.out)
+    _emit(_section(profile, "summary"))
+    failed = [s for s, v in profile["sources"].items() if v["status"] == SourceStatus.ERROR.value]
+    return 1 if failed else 0
+
+
+def _section(profile: dict, name: str) -> Any:
+    if name == "all":
+        return profile
+    if name == "summary":
+        keys = ("scan_id", "created_at", "score", "summary", "counts", "top_fixes")
+        return {k: profile[k] for k in keys} | {
+            "sources": {s: {"status": v["status"], "findings": v["findings"], "notes": v["notes"]}
+                        for s, v in profile["sources"].items()}
+        }
+    return profile[name]
+
+
+def _load_scan(profiles: ProfileStore, scan_id: str) -> dict:
+    try:
+        return profiles.load(scan_id)["profile"]
+    except KeyError:
+        sys.exit(f"No saved scan {scan_id}. See: exposure-graph profile list")
+
+
+def _load(scan_id: str | None) -> dict:
+    profiles = _profiles()
+    if scan_id:
+        return _load_scan(profiles, scan_id)
+    latest = profiles.latest()
+    if not latest:
+        sys.exit("No saved scans. Run: exposure-graph profile run")
+    return latest[1]["profile"]
+
+
+def cmd_profile_show(args) -> int:
+    _emit(_section(_load(args.scan_id), args.section), args.out)
+    return 0
+
+
+def cmd_profile_list(args) -> int:
+    profiles = _profiles()
+    for scan_id, created_at in profiles.list():
+        score = profiles.load(scan_id)["profile"]["score"]["overall"]
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(created_at))
+        print(f"{scan_id}\t{when}\tscore {score}")
+    return 0
+
+
+def cmd_profile_diff(args) -> int:
+    from .report.diff import diff_profiles
+
+    profiles = _profiles()
+    scans = [s for s, _ in profiles.list()]
+    to_id = args.to_id or (scans[0] if scans else None)
+    from_id = args.from_id or (scans[1] if len(scans) > 1 else None)
+    if not to_id or not from_id:
+        sys.exit("Need two saved scans to compare. Run: exposure-graph profile run")
+    _emit(diff_profiles(_load_scan(profiles, from_id), _load_scan(profiles, to_id)))
+    return 0
+
+
+def cmd_profile_delete(args) -> int:
+    profiles = _profiles()
+    if args.all:
+        profiles.delete_all()
+        print("Deleted every saved scan and the store's encryption key. Connected accounts are unchanged; "
+              "use `exposure-graph accounts remove` to disconnect them.")
+        return 0
+    if not args.scan_id:
+        sys.exit("Give a scan id, or --all")
+    if not profiles.delete(args.scan_id):
+        sys.exit(f"No saved scan {args.scan_id}")
+    print(f"Deleted scan {args.scan_id}")
+    return 0
+
+
+# --- parser -------------------------------------------------------------------
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="exposure-graph")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    acc = sub.add_parser("accounts", help="connect and manage mail accounts")
+    acc = sub.add_parser("accounts", help="connect and manage accounts")
     acc_sub = acc.add_subparsers(dest="action", required=True)
-    add = acc_sub.add_parser("add", help="connect a Google account via OAuth")
+    add = acc_sub.add_parser("add", help="connect a Google or Microsoft account via OAuth")
+    add.add_argument("--provider", choices=("google", "microsoft"), default="google")
     add.add_argument("--email", help="the account you intend to connect; anything else is rejected")
+    add.add_argument("--grant", action="append", choices=sorted(google.GRANTS),
+                     help="Google access to request (repeatable; default: gmail)")
     add.set_defaults(func=cmd_accounts_add)
-    acc_sub.add_parser("list").set_defaults(func=cmd_accounts_list)
+    grant = acc_sub.add_parser("grant", help="add access (such as drive) to a connected Google account")
+    grant.add_argument("email")
+    grant.add_argument("grant", choices=sorted(google.GRANTS))
+    grant.set_defaults(func=cmd_accounts_grant)
+    ls = acc_sub.add_parser("list")
+    ls.add_argument("--json", action="store_true")
+    ls.set_defaults(func=cmd_accounts_list)
     rm = acc_sub.add_parser("remove", help="forget an account and revoke its token")
     rm.add_argument("email")
+    rm.add_argument("--provider", choices=("google", "microsoft"), default="google")
     rm.set_defaults(func=cmd_accounts_remove)
 
-    scan = sub.add_parser("scan", help="scan connected sources")
+    scan = sub.add_parser("scan", help="dump raw source data")
     scan_sub = scan.add_subparsers(dest="source", required=True)
     g = scan_sub.add_parser("gmail", help="collect message metadata (headers only)")
     who = g.add_mutually_exclusive_group(required=True)
@@ -132,10 +425,40 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--out", help="write JSON lines here (mode 0600) instead of stdout")
     g.set_defaults(func=cmd_scan_gmail)
 
+    prof = sub.add_parser("profile", help="build and read exposure profiles")
+    prof_sub = prof.add_subparsers(dest="action", required=True)
+    run = prof_sub.add_parser("run", help="scan the chosen sources and build an exposure profile")
+    run.add_argument("--source", action="append", choices=ALL_SOURCES,
+                     help="source to scan (repeatable; default: all)")
+    run.add_argument("--max-messages", type=int, default=2000, help="max Gmail messages per account")
+    run.add_argument("--offline", action="store_true",
+                     help="skip optional network lookups (such as Chrome's latest version)")
+    run.add_argument("--no-save", action="store_true", help="don't save the profile in the encrypted store")
+    run.add_argument("--progress", action="store_true", help="print progress events as JSON lines on stderr")
+    run.add_argument("--out", help="also write the full profile here (mode 0600)")
+    run.set_defaults(func=cmd_profile_run)
+    show = prof_sub.add_parser("show", help="print a saved profile (latest by default)")
+    show.add_argument("scan_id", nargs="?")
+    show.add_argument("--section", choices=PROFILE_SECTIONS, default="summary")
+    show.add_argument("--out", help="write to this file (mode 0600) instead of stdout")
+    show.set_defaults(func=cmd_profile_show)
+    prof_sub.add_parser("list", help="list saved scans").set_defaults(func=cmd_profile_list)
+    diff = prof_sub.add_parser("diff", help="compare two saved scans (default: the latest two)")
+    diff.add_argument("--from", dest="from_id")
+    diff.add_argument("--to", dest="to_id")
+    diff.set_defaults(func=cmd_profile_diff)
+    delete = prof_sub.add_parser("delete", help="delete a saved scan, or everything with --all")
+    delete.add_argument("scan_id", nargs="?")
+    delete.add_argument("--all", action="store_true")
+    delete.set_defaults(func=cmd_profile_delete)
+
     args = p.parse_args(argv)
     try:
         return args.func(args)
     except google.OAuthError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except StoreError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
