@@ -213,6 +213,7 @@ uv run exposure-graph ui           # your real scans and accounts
 - Scans started from the page are saved to the same encrypted store as `profile run`, unless you untick "Save the result in the encrypted store".
 - The Accounts tab runs the same browser consent as `accounts add`. Export `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (and `MICROSOFT_CLIENT_ID`) before you start it.
 - Download JSON saves an unencrypted copy of a scan, which "Delete all scans" doesn't remove.
+- A running scan, or a sign-in still waiting on the browser, has a Cancel button on its panel.
 - Ctrl-C stops the server. A running scan is stopped first, so it removes its temporary files.
 
 ## Roadmap
