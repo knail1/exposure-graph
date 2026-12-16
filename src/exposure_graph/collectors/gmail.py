@@ -4,6 +4,10 @@ Reads message headers only (`format=metadata`), never bodies. Ported from
 athena's `internal/email/gmail.go` and `cmd/scanner`, with retries and
 backoff, refresh-and-retry on 401 at any page (athena only did it on page 0),
 and one client per account so several mailboxes can be scanned.
+
+Besides listing and reading headers, the client can count search results
+(`messages.list` `resultSizeEstimate`) and read the forwarding and filter
+settings. All of it is GET-only and works under `gmail.readonly` (spec R3).
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import time
 import urllib.parse
 from dataclasses import asdict, dataclass
 from email.utils import parseaddr
-from typing import Callable, Iterator, Protocol
+from typing import Callable, Iterator, NamedTuple, Protocol
 
 from ..http import Response, Transport, urllib_transport
 
@@ -33,7 +37,16 @@ class TokenSource(Protocol):
 
 
 class GmailError(Exception):
-    pass
+    """A Gmail API request failed. `status` is the HTTP status when there was one."""
+
+    def __init__(self, message: str = "", status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class SearchResult(NamedTuple):
+    estimate: int  # Gmail's resultSizeEstimate: approximate for large results
+    ids: list[str]  # the newest matching message ids, at most the requested limit
 
 
 @dataclass
@@ -124,7 +137,7 @@ class GmailClient:
             if _retryable(resp) and attempt < self.max_retries:
                 self.sleep(min(2**attempt, 32))
                 continue
-            raise GmailError(f"GET {path} failed: HTTP {resp.status}")
+            raise GmailError(f"GET {path} failed: HTTP {resp.status}", resp.status)
         raise GmailError(f"GET {path} failed after retries")
 
     def profile(self) -> dict:
@@ -161,6 +174,47 @@ class GmailClient:
     ) -> Iterator[EmailMetadata]:
         for mid in self.iter_message_ids(query, max_messages):
             yield self.get_metadata(mid)
+
+    # --- search counts (ids and Gmail's estimate only; no headers, no bodies) ---
+
+    def search(self, query: str, limit: int = 50, include_spam_trash: bool = False) -> SearchResult:
+        """One `messages.list` page: the estimated match count and up to `limit` newest ids.
+
+        Gmail leaves spam and trash out unless `include_spam_trash` is set, even
+        when the query says `in:spam`.
+        """
+        params = [("maxResults", str(max(1, min(int(limit), 500)))), ("q", query)]
+        if include_spam_trash:
+            params.append(("includeSpamTrash", "true"))
+        data = self._get("/users/me/messages", params)
+        ids = [ref["id"] for ref in data.get("messages", []) if ref.get("id")][: max(0, int(limit))]
+        estimate = int(data.get("resultSizeEstimate", 0) or 0)
+        return SearchResult(max(estimate, len(ids)), ids)
+
+    def count(self, query: str, include_spam_trash: bool = False) -> int:
+        """Gmail's estimate of how many messages match `query` (`maxResults=1`)."""
+        return self.search(query, limit=1, include_spam_trash=include_spam_trash).estimate
+
+    # --- settings (readable with gmail.readonly; a missing scope raises GmailError 403) ---
+
+    def auto_forwarding(self) -> dict:
+        """{enabled, emailAddress, disposition} from settings.getAutoForwarding."""
+        data = self._get("/users/me/settings/autoForwarding", [])
+        return {
+            "enabled": bool(data.get("enabled", False)),
+            "emailAddress": str(data.get("emailAddress", "") or ""),
+            "disposition": str(data.get("disposition", "") or ""),
+        }
+
+    def forwarding_addresses(self) -> list[dict]:
+        """[{forwardingEmail, verificationStatus}] from settings.forwardingAddresses.list."""
+        data = self._get("/users/me/settings/forwardingAddresses", [])
+        return [a for a in data.get("forwardingAddresses", []) if isinstance(a, dict)]
+
+    def filters(self) -> list[dict]:
+        """[{id, criteria, action}] from settings.filters.list. Empty when there are none."""
+        data = self._get("/users/me/settings/filters", [])
+        return [f for f in data.get("filter", []) if isinstance(f, dict)]
 
 
 def _retryable(resp: Response) -> bool:
