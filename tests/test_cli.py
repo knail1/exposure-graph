@@ -135,3 +135,34 @@ def test_setup_hints_ask_for_full_disk_access_only_when_needed():
     fine = {"sources": {"macos": {"stats": {"needs_full_disk_access": 0}}}}
     assert cli.setup_hints(needs) == [cli.FULL_DISK_ACCESS_HINT]
     assert cli.setup_hints(fine) == []
+
+
+class _Stub:
+    def __init__(self, name, result=None, boom=False):
+        self.name, self._result, self._boom = name, result, boom
+
+    def collect(self, ctx):
+        if self._boom:
+            raise RuntimeError("secret detail that must not be printed")
+        return self._result or CollectorResult(self.name)
+
+
+def test_profile_run_saves_prints_summary_and_reports_failures(profiles, accounts, monkeypatch, capsys):
+    from exposure_graph.collectors import macos
+
+    monkeypatch.setattr(macos, "local_device_id", lambda runner: "device:test")
+    stubs = [_Stub("macos", CollectorResult("macos", findings=[_finding("a")])), _Stub("chrome", boom=True)]
+    monkeypatch.setattr(cli, "build_collectors", lambda *args, **kw: stubs)
+
+    assert cli.main(["profile", "run", "--source", "macos", "--source", "chrome"]) == 1  # chrome failed
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["sources"]["macos"]["findings"] == 1
+    assert summary["sources"]["chrome"]["status"] == "error"
+    assert "secret detail" not in captured.out + captured.err
+    assert "Scanning macos, chrome" in captured.err
+    assert [s for s, _ in profiles.list()] == [summary["scan_id"]]  # saved encrypted
+
+    stubs[1] = _Stub("chrome")
+    assert cli.main(["profile", "run", "--no-save"]) == 0
+    assert len(profiles.list()) == 1  # --no-save left the history alone
