@@ -32,7 +32,7 @@ import sys
 import time
 from typing import Any
 
-from .auth import google, microsoft
+from .auth import connect, google, microsoft
 from .auth.accounts import Account, AccountStore, GoogleCredentials, KeyringBackend, credentials_for
 from .collectors.gmail import ACCOUNT_SIGNAL_QUERY, GmailClient
 from .model import CollectorResult, ScanContext, SourceStatus
@@ -104,21 +104,11 @@ def _emit(obj: Any, out: str | None = None) -> None:
 def cmd_accounts_add(args) -> int:
     print("Opening your browser for consent...", file=sys.stderr)
     if args.provider == "microsoft":
-        client = _microsoft_client()
-        identity, tokens = microsoft.run_loopback_flow(
-            client, login_hint=args.email, expected_email=args.email
-        )
+        clients = {"microsoft_client": _microsoft_client()}
     else:
-        client = _google_client()
-        identity, tokens = google.run_loopback_flow(
-            client, scopes=google.scopes_for(args.grant or ["gmail"]),
-            login_hint=args.email, expected_email=args.email,
-        )
-    _store().add(
-        Account(args.provider, identity.email, identity.sub, tokens.scopes, time.time()),
-        tokens.refresh_token or "",
-    )
-    print(f"Connected {identity.email} (scopes: {' '.join(tokens.scopes)})")
+        clients = {"google_client": _google_client()}
+    account = connect.add_account(_store(), args.provider, args.email, args.grant, **clients)
+    print(f"Connected {account.email} (scopes: {' '.join(account.scopes)})")
     return 0
 
 
@@ -128,17 +118,12 @@ def cmd_accounts_grant(args) -> int:
     if not account:
         sys.exit(f"{args.email} is not connected. Run: exposure-graph accounts add --email {args.email}")
     print("Opening your browser to add access...", file=sys.stderr)
-    identity, tokens = google.run_loopback_flow(
-        _google_client(), scopes=google.scopes_for([args.grant]), login_hint=account.email,
-        expected_email=account.email, include_granted_scopes=True, expected_sub=account.sub,
-    )
-    store.add(Account("google", identity.email, identity.sub, tokens.scopes, account.added_at),
-              tokens.refresh_token or "")
-    if args.grant not in google.grants_in(tokens.scopes):
+    updated, granted = connect.add_grant(store, account, args.grant, google_client=_google_client())
+    if not granted:
         print(f"warning: {args.grant} access was not granted (it may have been unticked on the consent "
               "screen); the account keeps its other access", file=sys.stderr)
         return 1
-    print(f"Added {args.grant} access for {identity.email}")
+    print(f"Added {args.grant} access for {updated.email}")
     return 0
 
 
@@ -159,12 +144,7 @@ def cmd_accounts_list(args) -> int:
 
 
 def _grants(a: Account) -> set[str]:
-    if a.provider == "google":
-        return google.grants_in(a.scopes)
-    if a.provider == "microsoft":
-        files = any(s.split("/")[-1].lower().startswith("files.") for s in a.scopes)
-        return {"onedrive"} if files else set()
-    return set()
+    return connect.account_grants(a)
 
 
 def cmd_accounts_remove(args) -> int:
@@ -172,15 +152,7 @@ def cmd_accounts_remove(args) -> int:
     account = store.get(args.email, args.provider)
     if not account:
         sys.exit(f"{args.email} is not connected")
-    token = store.remove(account)
-    if account.provider == "microsoft":
-        print(f"Removed {account.email}. Microsoft has no revoke API; remove the app's access at "
-              f"{microsoft.REVOKE_HELP_URL['personal']} (personal) or "
-              f"{microsoft.REVOKE_HELP_URL['work_or_school']} (work or school).")
-        return 0
-    revoked = google.revoke(token) if token else False
-    print(f"Removed {account.email}" + (" and revoked access" if revoked else
-          " (revoke failed or no token; check https://myaccount.google.com/permissions)"))
+    print(connect.remove_account(store, account))
     return 0
 
 
