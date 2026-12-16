@@ -43,7 +43,9 @@ Contents:
 
 ### Phase 2: Email (weeks 5–9)
 - [ ] Register a Google Cloud project and OAuth consent screen (testing mode, up to 100 test users)
-- [ ] Desktop OAuth flow with PKCE and loopback redirect; tokens stored in the Keychain
+- [x] Desktop OAuth flow with PKCE and loopback redirect; tokens stored in the Keychain (see `docs/specs/email-oauth-connector.md`)
+- [x] Multiple mailboxes: connect, list, remove (with revoke), and scan one or all
+- [x] Gmail metadata collector (headers only) with athena's account-signal query, retries, and backoff
 - [ ] Decide between `gmail.readonly` and `gmail.metadata` (see [§11](#11-open-questions))
 - [ ] Account inventory extractor: sender domains, welcome emails, receipts, password resets
 - [ ] Breach and security notice detector

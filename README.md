@@ -4,7 +4,7 @@
 
 The premise is simple: the attacker hasn't arrived yet. Instead of waiting for an incident, we scan the places where a consumer's risk accumulates and show them what an attacker would find.
 
-> **Status:** early design. Nothing is implemented yet. This README describes the intended scope, architecture, and known constraints.
+> **Status:** early. The Gmail OAuth connector and metadata collector work (multi-account); everything else is design. This README describes the intended scope, architecture, and known constraints.
 
 ---
 
@@ -149,25 +149,44 @@ Nothing important lives only in chat, email, or a private doc. If a decision was
 
 ```
 docs/
-  adr/            architecture decision records
-  design/         product spec, UX, and design notes
-src/
-  collectors/     one module per source (gmail, drive, onedrive, icloud, chrome, macos)
-  graph/          normalizer, graph model, scoring
-  report/         exposure profile output
+  adr/              architecture decision records
+  design/           product spec, UX, and design notes
+  specs/            component tech specs (e.g. email-oauth-connector.md)
+src/exposure_graph/
+  auth/             OAuth / OIDC and multi-account token storage
+  collectors/       one module per source (gmail, drive, onedrive, icloud, chrome, macos)
+  graph/            normalizer, graph model, scoring
+  report/           exposure profile output
+  cli.py            command line entry point
 tests/
-  fixtures/       synthetic test data only, never real user data
+  fixtures/         synthetic test data only, never real user data
 .github/
-  ISSUE_TEMPLATE/ issue templates
-  workflows/      CI (lint, tests, secret scanning)
-todo.md           plan, spec, and checklist
+  ISSUE_TEMPLATE/   issue templates
+  workflows/        CI (lint, tests, secret scanning)
+todo.md             plan, spec, and checklist
+```
+
+## Getting started
+
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv run --extra dev pytest            # run the tests (offline)
+uv run exposure-graph --help
+```
+
+Connecting a real mailbox needs a Google OAuth "Desktop app" client. Follow the setup in [docs/specs/email-oauth-connector.md](docs/specs/email-oauth-connector.md#8-setup-to-run-against-a-real-mailbox), then:
+
+```bash
+uv run exposure-graph accounts add --email you@example.com   # repeat for each mailbox
+uv run exposure-graph scan gmail --all --max 500
 ```
 
 ## Roadmap
 
 The full plan, product spec, and checklist are in [todo.md](todo.md).
 
-- [ ] OAuth onboarding and secure token storage (Gmail first)
+- [x] OAuth onboarding and secure token storage (Gmail first, multi-account)
 - [ ] Google Drive and OneDrive sharing collectors
 - [ ] iCloud Drive local file collector
 - [ ] Sensitivity classifiers for file types and mail categories
