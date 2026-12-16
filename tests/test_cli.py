@@ -8,7 +8,7 @@ import pytest
 
 from exposure_graph import cli
 from exposure_graph.auth.accounts import Account, AccountStore, MemoryBackend
-from exposure_graph.model import Breadth, CollectorResult, Finding, Remediation
+from exposure_graph.model import Breadth, CollectorResult, Finding, Remediation, SourceStatus
 from exposure_graph.report.profile import build_profile
 from exposure_graph.store import ProfileStore
 
@@ -166,3 +166,40 @@ def test_profile_run_saves_prints_summary_and_reports_failures(profiles, account
     stubs[1] = _Stub("chrome")
     assert cli.main(["profile", "run", "--no-save"]) == 0
     assert len(profiles.list()) == 1  # --no-save left the history alone
+
+
+def test_build_collectors_wires_every_source_and_explains_skips(accounts, monkeypatch):
+    import argparse
+
+    from exposure_graph.auth import google
+    from exposure_graph.collectors.chrome import ChromeCollector
+    from exposure_graph.collectors.gdrive import GoogleDriveCollector
+    from exposure_graph.collectors.gmail_findings import GmailCollector
+    from exposure_graph.collectors.icloud import ICloudDriveCollector
+    from exposure_graph.collectors.macos import MacOSCollector
+    from exposure_graph.collectors.onedrive import OneDriveCollector
+
+    args = argparse.Namespace(offline=True, max_messages=100)
+    gmail_only = Account("google", "alice@example.com", "g-1", list(google.scopes_for(["gmail"])), 1.0)
+    client = google.ClientConfig("cid")
+    built = cli.build_collectors(cli.ALL_SOURCES, [gmail_only], accounts, client, None, args)
+    by_name = {c.name: c for c in built}
+    assert list(by_name) == list(cli.ALL_SOURCES)
+    assert isinstance(by_name["macos"], MacOSCollector)
+    assert isinstance(by_name["icloud"], ICloudDriveCollector)
+    assert isinstance(by_name["chrome"], ChromeCollector) and by_name["chrome"].check_latest_version is False
+    assert isinstance(by_name["gmail"], GmailCollector) and by_name["gmail"].max_messages == 100
+
+    # No Drive grant and no Microsoft account: the source says why and how to fix it.
+    drive = by_name["gdrive"].collect(None)
+    assert drive.status == SourceStatus.SKIPPED and "accounts grant <email> drive" in drive.notes[0]
+    onedrive = by_name["onedrive"].collect(None)
+    assert onedrive.status == SourceStatus.SKIPPED and "--provider microsoft" in onedrive.notes[0]
+
+    both = Account("google", "alice@example.com", "g-1", list(google.scopes_for(["gmail", "drive"])), 1.0)
+    ms = Account("microsoft", "carol@example.com", "m-1", ["openid", "Files.Read"], 1.0)
+    from exposure_graph.auth import microsoft
+    built = cli.build_collectors(["gdrive", "onedrive"], [both, ms], accounts, google.ClientConfig("cid"),
+                                 microsoft.ClientConfig("mid"), args)
+    assert isinstance(built[0], GoogleDriveCollector) and isinstance(built[1], OneDriveCollector)
+    assert [a.email for a, _ in built[1].accounts] == ["carol@example.com"]
