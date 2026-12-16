@@ -147,8 +147,10 @@ def test_attack_paths_are_mixed_and_cross_sources():
     assert any(resets <= set(nodes(a)) for a in paths)
     # An unencrypted Mac hands over what iCloud Drive keeps on it.
     assert any(nodes(a)[0] == demo.DEMO_DEVICE_ID and nodes(a)[-1].startswith("file:icloud:") for a in paths)
-    # Forwarded mail starts at the external mailbox.
-    assert any(a["steps"][0]["type"] == "external_mailbox" for a in paths)
+    # Forwarded mail starts at the external mailbox. It gives the mail and the password resets in it,
+    # not the Google account, so it never reaches what the account keeps in Drive.
+    forwarded = [a for a in paths if a["steps"][0]["type"] == "external_mailbox"]
+    assert forwarded and not any(n.startswith("file:gdrive:") for a in forwarded for n in nodes(a))
 
 
 def test_fixed_variant_still_has_paths_including_the_extension():
