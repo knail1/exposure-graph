@@ -50,7 +50,7 @@ class EdgeType(str, enum.Enum):
     HAS_ACCESS_TO = "has_access_to"  # extension or app → data it can read
     PUBLIC_VIA = "public_via"  # public share link → the file it exposes
     SHARED_WITH = "shared_with"  # grant to a person, group or domain → the file it exposes
-    RECEIVES_MAIL_OF = "receives_mail_of"  # external mailbox → account whose mail is forwarded to it
+    RECEIVES_MAIL_OF = "receives_mail_of"  # mailbox (external or connected) → account forwarding to it
     GRANTED = "granted"  # app → device capability it holds (camera, Full Disk Access)
     RUNS_ON = "runs_on"  # browser → device. Informational, not an attack step.
 

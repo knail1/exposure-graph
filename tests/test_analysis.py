@@ -191,6 +191,18 @@ def test_entry_points_decide_where_paths_start():
     assert plain.entry_points is None  # profiles saved before this field still load
 
 
+def test_breach_at_a_site_starts_at_your_saved_password_for_it():
+    """A breach notice for spotify.com leaks the password saved for it, which is reused for Google."""
+    g, _ = build_graph(all_results())
+    breach = Finding("gmail", "breach_notice", "spotify.com reported a data breach", "service:spotify.com",
+                     0.7, Breadth.PUBLIC, 0.6, Remediation("Change your spotify.com password"))
+    paths = find_attack_paths(g, [breach])
+    assert paths and {p.nodes[0] for p in paths} == {CRED_SPOTIFY}
+    to_mail = [p for p in paths if p.nodes[-1] == EMAIL]
+    assert to_mail and to_mail[0].edges[0] == EdgeType.REUSED_ACROSS
+    assert not [p for p in paths if p.nodes == [CRED_SPOTIFY, "service:spotify.com"]]  # restates it
+
+
 def test_profile_shape_score_and_top_fixes():
     profile = build_profile(all_results(), scan_id="s1", created_at=1000.0)
     assert profile["schema"] == PROFILE_SCHEMA

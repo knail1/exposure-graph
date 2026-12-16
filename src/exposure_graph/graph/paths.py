@@ -21,7 +21,8 @@ Mac) and follows attack edges to an asset worth having.
   would always win and hide where the chain actually goes.
 - Paths start where the outsider stands. A finding on a publicly linked file
   starts its path at the link (share → file); a finding about forwarded mail
-  starts at the external mailbox that receives it. A finding can also name
+  starts at the external mailbox that receives it; a breach notice for a site
+  starts at your saved password for that site, which the breach may leak. A finding can also name
   its entry points: a per-profile password-reuse finding starts at the reused
   credentials, and a hygiene setting stored on a node (sites allowed to use
   the camera) names none, so it never starts a path.
@@ -54,8 +55,11 @@ MIN_PATH_RISK = 0.02
 
 TARGET_TYPES = {NodeType.EMAIL_ACCOUNT, NodeType.SERVICE_ACCOUNT, NodeType.FILE, NodeType.FOLDER,
                 NodeType.DEVICE}
-# Edges whose source is where an outsider stands when the target has the finding.
-OUTSIDER_EDGES = {EdgeType.PUBLIC_VIA, EdgeType.SHARED_WITH, EdgeType.RECEIVES_MAIL_OF}
+# Edges whose source is what an outsider holds when the target has the finding: the link to a
+# shared file, the mailbox that mail is forwarded to, or the saved password for a site that was
+# breached (or long forgotten) and may leak it.
+OUTSIDER_EDGES = {EdgeType.PUBLIC_VIA, EdgeType.SHARED_WITH, EdgeType.RECEIVES_MAIL_OF,
+                  EdgeType.AUTHENTICATES}
 # Steps a finding already describes: a leaked password signs in to its own site, a link opens its
 # own file. A path made only of these restates its finding and would count the same risk twice.
 DEFINING_EDGES = {EdgeType.AUTHENTICATES, EdgeType.PUBLIC_VIA, EdgeType.SHARED_WITH,
