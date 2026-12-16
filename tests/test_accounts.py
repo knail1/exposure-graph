@@ -61,3 +61,17 @@ def test_credentials_without_token_require_reauth(store):
     acct = Account("google", "ghost@example.com", "9")
     with pytest.raises(google.ReauthRequired):
         GoogleCredentials(CLIENT, acct, store, http=FakeHttp()).access_token()
+
+
+class LockedKeychain(MemoryBackend):
+    def get(self, key):
+        raise RuntimeError("keychain locked: /Users/alice/Library/Keychains/login.keychain-db")
+
+
+def test_keychain_failure_is_an_oauth_error_without_details(tmp_path):
+    store = AccountStore(LockedKeychain(), home=tmp_path / "eg")
+    acct = Account("google", "alice@example.com", "1", [google.GMAIL_READONLY])
+    with pytest.raises(google.OAuthError) as e:
+        GoogleCredentials(CLIENT, acct, store, http=FakeHttp()).access_token()
+    assert "Keychain (RuntimeError)" in str(e.value) and "/Users" not in str(e.value)
+    assert not isinstance(e.value, google.ReauthRequired)

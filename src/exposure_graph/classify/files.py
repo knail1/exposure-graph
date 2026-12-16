@@ -42,7 +42,7 @@ _SECRET_NAMES = {
 
 # Extensions, without the dot.
 _SECRET_EXTENSIONS = {
-    "pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "asc", "gpg", "pgp", "ovpn",
+    "pem", "p12", "pfx", "jks", "keystore", "ppk", "asc", "gpg", "pgp", "ovpn",
     "kdbx", "kdb", "1pux", "1pif", "agilekeychain", "opvault", "keychain", "keychain-db",
     "psafe3", "mobileprovision",
 }
@@ -50,6 +50,13 @@ _DATABASE_EXTENSIONS = {"sql", "sqlite", "sqlite3", "db", "dump", "mdb", "accdb"
 _ARCHIVE_EXTENSIONS = {"zip", "tar", "gz", "tgz", "7z", "rar", "dmg", "iso"}
 _SPREADSHEET_EXTENSIONS = {"csv", "tsv", "xls", "xlsx", "numbers", "ods"}
 _IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "heic", "tif", "tiff", "pdf", "gif", "webp"}
+
+# ".key" is a private key on servers but usually a Keynote deck on a Mac, so it counts as a
+# secret only when its MIME type or name says key (precision first, ADR 0003).
+_KEYNOTE_MIMES = {"application/x-iwork-keynote-sffkey", "application/vnd.apple.keynote"}
+_KEY_MIMES = {"application/x-pem-file", "application/pkcs8", "application/x-pkcs8",
+              "application/pgp-keys", "application/x-x509-ca-cert"}
+_HOSTNAME = re.compile(r"^(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+)$")
 
 _MIME_EXTENSION = {
     "application/vnd.google-apps.spreadsheet": "xlsx",
@@ -102,8 +109,24 @@ _RULES: list[tuple[re.Pattern[str], float, str, str]] = [
 ]
 
 
+_KEY_FILE_HINT = _rx(r"private", r"priv", r"server", r"client", r"ssl", r"tls", r"certs?", r"certificate",
+                     r"rsa", r"ecdsa", r"ed25519", r"ssh", r"gpg", r"pgp", r"signing", r"secret", r"apns",
+                     r"jwt", r"auth ?key")
+
+
 def _normalize(name: str) -> str:
-    return re.sub(r"[\s_\-.()\[\]+,]+", " ", name.lower()).strip()
+    return re.sub(r"[\s_\-.()\[\]+,'\u2018\u2019]+", " ", name.lower()).strip()
+
+
+
+
+def _is_private_key_file(stem: str, mime_type: str) -> bool:
+    mime = (mime_type or "").lower()
+    if mime in _KEYNOTE_MIMES:
+        return False
+    if mime in _KEY_MIMES or _HOSTNAME.match(stem.lower()):
+        return True
+    return bool(_KEY_FILE_HINT.search(" " + _normalize(stem) + " "))
 
 
 def _extension(name: str) -> str:
@@ -123,6 +146,8 @@ def classify_file(name: str, mime_type: str = "") -> FileSensitivity:
         return FileSensitivity(1.0, ("secret",), "file name is a well-known secrets file")
     if ext in _SECRET_EXTENSIONS:
         return FileSensitivity(1.0, ("secret",), f".{ext} files hold keys, certificates or password vaults")
+    if ext == "key" and _is_private_key_file(base[:-4], mime_type):
+        return FileSensitivity(1.0, ("secret",), "a .key file named like a private key")
 
     stem = _normalize(base[: -(len(ext) + 1)] if ext and lower.endswith("." + ext) else base)
     best = BASELINE

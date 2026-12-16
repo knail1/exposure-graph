@@ -136,10 +136,28 @@ def test_attack_path_from_leaked_password_reaches_the_mailbox():
     d = to_mail[0].to_dict(g)
     assert d["steps"][0]["node"] == CRED_SPOTIFY and d["steps"][1]["via"] == "reused_across"
     assert "is the same as" in d["summary"] and len(d["steps"]) <= 7
-    # never ends on a stepping stone, and never just restates a finding in one step
+    # never ends on a stepping stone, and never just restates its finding
     assert all(g.nodes[p.nodes[-1]].type != NodeType.CREDENTIAL for p in paths)
-    assert all(len(p.nodes) >= 3 for p in paths)
     assert not [p for p in paths if p.nodes == [SHARE, TAX]]  # the public-file finding already says this
+    assert not [p for p in paths if p.nodes == [CRED_SPOTIFY, "service:spotify.com"]]  # nor the leak
+
+
+def test_one_step_that_joins_two_exposures_is_a_path():
+    """An unencrypted Mac holding a passport scan: the disk finding plus a file it didn't know about."""
+    results = all_results()
+    passport = "file:icloud:p1"
+    results.append(CollectorResult("icloud", nodes=[
+        Node(DEVICE, NodeType.DEVICE, "This Mac"),
+        Node(passport, NodeType.FILE, "Passport scan.pdf", {"sensitivity": 0.9}),
+    ], edges=[Edge(DEVICE, passport, EdgeType.CONTROLS)]))
+    g, _ = build_graph(results)
+    filevault = macos_result().findings
+    paths = find_attack_paths(g, filevault)
+    one_step = [p for p in paths if p.nodes == [DEVICE, passport]]
+    via_google = [p for p in find_attack_paths(g, chrome_result().findings) if "service:google.com" in p.nodes]
+    assert via_google and "your Google account, which controls alice@example.com" in (
+        via_google[0].to_dict(g)["summary"])
+    assert one_step and one_step[0].to_dict(g)["summary"] == 'This Mac controls "Passport scan.pdf".'
 
 
 def test_paths_start_where_the_outsider_stands():

@@ -57,3 +57,19 @@ def test_ordinary_files_are_not_sensitive(name):
 
 def test_google_native_types_use_mime():
     assert classify_file("Customers", "application/vnd.google-apps.spreadsheet").score >= 0.7
+
+
+@pytest.mark.parametrize("name,mime,score", [
+    ("Driver's license.jpg", "", 0.9),
+    ("Driver\u2019s License scan.pdf", "", 0.9),  # macOS types a curly apostrophe
+    ("Alice's passport.png", "", 0.9),
+    ("Will's birthday.png", "", 0.1),
+    ("Q3 Review.key", "", 0.1),  # a Keynote deck
+    ("server.key", "application/x-iwork-keynote-sffkey", 0.1),  # the MIME type says Keynote
+    ("server.key", "", 1.0),
+    ("example.com.key", "", 1.0),
+    ("private.key", "", 1.0),
+    ("deck.key", "application/x-pem-file", 1.0),
+])
+def test_apostrophes_and_key_files(name, mime, score):
+    assert classify_file(name, mime).score == score

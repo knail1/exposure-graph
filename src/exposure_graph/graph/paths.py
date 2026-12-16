@@ -26,9 +26,10 @@ Mac) and follows attack edges to an asset worth having.
   credentials, and a hygiene setting stored on a node (sites allowed to use
   the camera) names none, so it never starts a path.
 
-- Paths chain at least two steps. One step (leaked password → its site, link
-  → file) is what the finding itself says; counting it again as a path would
-  double the same risk in the score.
+- Paths go beyond what their finding says. A leaked password signing in to
+  its own site, or a link opening its own file, is the finding itself, and
+  counting it again would double the same risk. One step that joins two
+  exposures still counts: an unencrypted Mac holding a passport scan.
 
 Search: from each start, a best-first search maximizing the product of edge
 weights (all ≤ 1, so it's Dijkstra on −log w), at most MAX_NODES nodes per
@@ -48,7 +49,6 @@ from .model import EdgeType, Graph, Node, NodeType, traversable
 from .scoring import node_values
 
 MAX_NODES = 7
-MIN_NODES = 3  # a one-step "path" only restates its finding, and would count the same risk twice
 LOCAL_FOOTHOLD_MIN_EXPLOITABILITY = 0.6
 MIN_PATH_RISK = 0.02
 
@@ -56,6 +56,10 @@ TARGET_TYPES = {NodeType.EMAIL_ACCOUNT, NodeType.SERVICE_ACCOUNT, NodeType.FILE,
                 NodeType.DEVICE}
 # Edges whose source is where an outsider stands when the target has the finding.
 OUTSIDER_EDGES = {EdgeType.PUBLIC_VIA, EdgeType.SHARED_WITH, EdgeType.RECEIVES_MAIL_OF}
+# Steps a finding already describes: a leaked password signs in to its own site, a link opens its
+# own file. A path made only of these restates its finding and would count the same risk twice.
+DEFINING_EDGES = {EdgeType.AUTHENTICATES, EdgeType.PUBLIC_VIA, EdgeType.SHARED_WITH,
+                  EdgeType.RECEIVES_MAIL_OF}
 
 
 def is_target(node: Node) -> bool:
@@ -121,7 +125,8 @@ def describe(node: Node) -> str:
     label = node.label or node.id
     match node.type:
         case NodeType.SERVICE_ACCOUNT:
-            return f"your {label} account"
+            provider = node.attrs.get("identity_provider")
+            return f"your {provider.capitalize() if provider else label} account"
         case NodeType.CREDENTIAL:
             return f"your saved password for {label}"
         case NodeType.BROWSER_PROFILE:
@@ -165,13 +170,14 @@ def find_attack_paths(
 
     candidates: list[AttackPath] = []
     for entry, (likelihood, finding) in sorted(footholds.items()):
-        starts = [entry] + sorted(
-            e.src for e in graph.in_edges(entry)
-            if e.type in OUTSIDER_EDGES and e.src not in footholds
-        )
+        # Start where the outsider stands: at the link to a file, or the mailbox that mail is
+        # forwarded to. Only an entry no outsider edge leads into is its own start.
+        starts = sorted(e.src for e in graph.in_edges(entry) if e.type in OUTSIDER_EDGES) or [entry]
         for start in starts:
             for target, (product, nodes, edges) in _best_paths_from(graph, start).items():
-                if len(nodes) < MIN_NODES or not is_target(graph.nodes[target]):
+                if target == start or not is_target(graph.nodes[target]):
+                    continue
+                if all(e in DEFINING_EDGES for e in edges):
                     continue
                 risk = round(likelihood * product * values.get(target, 0.0), 4)
                 if risk >= MIN_PATH_RISK:

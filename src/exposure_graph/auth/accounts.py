@@ -182,14 +182,26 @@ class OAuthCredentials:
             and self.clock() < self._expires_at - self.skew
         ):
             return self._access_token
-        rt = self.store.refresh_token(self.account)
+        try:
+            rt = self.store.refresh_token(self.account)
+        except Exception as e:  # noqa: BLE001 - a locked or unavailable Keychain raises many types
+            raise google.OAuthError(
+                f"couldn't read the saved sign-in for {self.account.email} from the Keychain "
+                f"({type(e).__name__})") from None
         if not rt:
             raise google.ReauthRequired(f"no refresh token stored for {self.account.email}")
         tokens = self._refresh(rt)
-        if tokens.refresh_token and tokens.refresh_token != rt:
-            self.store.add(self.account, tokens.refresh_token)  # rotation
         self._access_token = tokens.access_token
         self._expires_at = tokens.expires_at
+        if tokens.refresh_token and tokens.refresh_token != rt:
+            try:
+                self.store.add(self.account, tokens.refresh_token)  # rotation
+            except Exception as e:  # noqa: BLE001
+                # The provider may already have retired the old refresh token, so say so now
+                # rather than fail mysteriously on the next scan.
+                raise google.OAuthError(
+                    f"couldn't save the renewed sign-in for {self.account.email} to the Keychain "
+                    f"({type(e).__name__}); reconnect the account if the next scan fails") from None
         return self._access_token
 
 
